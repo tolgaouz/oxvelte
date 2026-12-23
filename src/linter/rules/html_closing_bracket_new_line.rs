@@ -2,10 +2,10 @@
 //! the closing bracket of elements.
 //! 🔧 Fixable
 
-use crate::ast::Element;
-use crate::ast::TemplateNode;
+use crate::ast::{Attribute, Element, TemplateNode};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
 use oxc::span::Span;
+use serde_json::Value;
 
 pub struct HtmlClosingBracketNewLine;
 
@@ -19,174 +19,151 @@ impl Rule for HtmlClosingBracketNewLine {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
-        let get_str = |key: &str| opts.and_then(|o| o.get(key)).and_then(|v| v.as_str());
-        let singleline_expect_newline = get_str("singleline")
-            .map(|s| s == "always")
-            .unwrap_or(false);
-        let multiline_expect_newline = get_str("multiline").map(|s| s == "always").unwrap_or(true);
-        let sc = opts.and_then(|o| o.get("selfClosingTag"));
-        let sc_get = |key: &str| {
-            sc.and_then(|o| o.get(key))
-                .and_then(|v| v.as_str())
-                .map(|s| s == "always")
-        };
-        let (sc_singleline, sc_multiline) = (sc_get("singleline"), sc_get("multiline"));
-        let line_starts = build_line_starts(ctx.source);
+        let options = Options::new(ctx.config.options.as_ref().and_then(|v| v.get(0)));
+        let ast = ctx.ast;
 
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
-            let el = match node {
-                TemplateNode::Element(el) => el,
-                _ => return,
-            };
+        let scripts = [&ast.instance, &ast.module].into_iter().flatten();
+        let blocks = scripts
+            .map(|script| (script.span, script.attrs_span, script.content_span))
+            .chain(
+                ast.css
+                    .iter()
+                    .map(|style| (style.span, style.attrs_span, style.content_span)),
+            );
+        for (span, attributes, content) in blocks {
+            for tag in block_tags(ctx.source, span, attributes, content) {
+                check_tag(ctx, &options, &tag);
+            }
+        }
 
-            let Some(start_data) = start_tag_data(el, &line_starts) else {
+        walk_template_nodes(&ast.html, &mut |node| {
+            let TemplateNode::Element(element) = node else {
                 return;
             };
-            let is_self_closing = el.self_closing;
-            let expect_newline = if start_data.multiline {
-                if is_self_closing {
-                    sc_multiline.unwrap_or(multiline_expect_newline)
-                } else {
-                    multiline_expect_newline
-                }
-            } else if is_self_closing {
-                sc_singleline.unwrap_or(singleline_expect_newline)
-            } else {
-                singleline_expect_newline
-            };
-            report_if_needed(ctx, start_data, if expect_newline { 1 } else { 0 }, true);
-
-            if let Some(end_data) = end_tag_data(el, &line_starts) {
-                let expect_newline = if end_data.multiline {
-                    multiline_expect_newline
-                } else {
-                    singleline_expect_newline
-                };
-                report_if_needed(ctx, end_data, if expect_newline { 1 } else { 0 }, false);
+            check_tag(ctx, &options, &start_tag(element));
+            if let Some(span) = element.end_tag_span {
+                check_tag(ctx, &options, &end_tag(span, element.name.len()));
             }
         });
     }
 }
 
-#[derive(Clone, Copy)]
-struct BracketData {
-    actual: usize,
+struct Options {
+    singleline: bool,
     multiline: bool,
-    replace_span: Span,
-    report_span: Span,
+    self_closing_singleline: bool,
+    self_closing_multiline: bool,
 }
 
-fn start_tag_data(el: &Element<'_>, line_starts: &[usize]) -> Option<BracketData> {
-    let bracket = el.start_tag_end;
-    let end_token_start = if el.self_closing {
-        bracket.checked_sub(1)?
-    } else {
-        bracket
+impl Options {
+    fn new(options: Option<&Value>) -> Self {
+        let is_always = |options: Option<&Value>, key: &str| {
+            let value = options?.get(key)?.as_str()?;
+            Some(value == "always")
+        };
+        let self_closing = options.and_then(|options| options.get("selfClosingTag"));
+        let singleline = is_always(options, "singleline").unwrap_or(false);
+        let multiline = is_always(options, "multiline").unwrap_or(true);
+        Self {
+            singleline,
+            multiline,
+            self_closing_singleline: is_always(self_closing, "singleline").unwrap_or(singleline),
+            self_closing_multiline: is_always(self_closing, "multiline").unwrap_or(multiline),
+        }
+    }
+
+    fn expects_line_break(&self, kind: TagKind, is_multiline: bool) -> bool {
+        match (kind, is_multiline) {
+            (TagKind::SelfClosing, false) => self.self_closing_singleline,
+            (TagKind::SelfClosing, true) => self.self_closing_multiline,
+            (_, false) => self.singleline,
+            (_, true) => self.multiline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Start,
+    SelfClosing,
+    End,
+}
+
+struct Tag {
+    kind: TagKind,
+    start: u32,
+    /// From the end of the last name or attribute to the `>` or `/>`.
+    gap: Span,
+}
+
+fn start_tag(element: &Element<'_>) -> Tag {
+    let last_end = match element.attributes.last() {
+        Some(
+            Attribute::NormalAttribute { span, .. }
+            | Attribute::Spread { span }
+            | Attribute::Directive { span, .. },
+        ) => span.end,
+        None => element.name_span.end,
     };
-    let prev_end = el
-        .attributes
-        .last()
-        .map(attr_span)
-        .map(|span| span.end)
-        .unwrap_or(el.name_span.end);
-    bracket_data(line_starts, el.span.start, prev_end, end_token_start)
-}
-
-fn end_tag_data(el: &Element<'_>, line_starts: &[usize]) -> Option<BracketData> {
-    let end_tag = el.end_tag_span?;
-    let name_end = end_tag.start + 2 + el.name.len() as u32;
-    let bracket = end_tag.end.checked_sub(1)?;
-    if name_end > bracket {
-        return None;
-    }
-    bracket_data(line_starts, end_tag.start, name_end, bracket)
-}
-
-fn bracket_data(
-    line_starts: &[usize],
-    node_start: u32,
-    prev_end: u32,
-    end_token_start: u32,
-) -> Option<BracketData> {
-    if prev_end > end_token_start {
-        return None;
-    }
-    let prev_line = line_number_at(line_starts, prev_end as usize);
-    let end_token_line = line_number_at(line_starts, end_token_start as usize);
-    let actual = end_token_line.saturating_sub(prev_line);
-    let multiline = line_number_at(line_starts, node_start as usize) != prev_line;
-    let replace_span = Span::new(prev_end, end_token_start);
-    Some(BracketData {
-        actual,
-        multiline,
-        replace_span,
-        report_span: replace_span,
-    })
-}
-
-fn attr_span(attr: &crate::ast::Attribute) -> Span {
-    match attr {
-        crate::ast::Attribute::NormalAttribute { span, .. }
-        | crate::ast::Attribute::Spread { span }
-        | crate::ast::Attribute::Directive { span, .. } => *span,
+    let (kind, bracket) = if element.self_closing {
+        (TagKind::SelfClosing, element.start_tag_end - 1)
+    } else {
+        (TagKind::Start, element.start_tag_end)
+    };
+    Tag {
+        kind,
+        start: element.span.start,
+        gap: Span::new(last_end, bracket.max(last_end)),
     }
 }
 
-fn build_line_starts(source: &str) -> Vec<usize> {
-    std::iter::once(0)
-        .chain(
-            source
-                .bytes()
-                .enumerate()
-                .filter(|(_, byte)| *byte == b'\n')
-                .map(|(idx, _)| idx + 1),
-        )
-        .collect()
+fn end_tag(span: Span, name_len: usize) -> Tag {
+    let name_end = span.start + "</".len() as u32 + name_len as u32;
+    Tag {
+        kind: TagKind::End,
+        start: span.start,
+        gap: Span::new(name_end, (span.end - 1).max(name_end)),
+    }
 }
 
-fn line_number_at(line_starts: &[usize], offset: usize) -> usize {
-    line_starts
-        .partition_point(|&start| start <= offset)
-        .saturating_sub(1)
+/// The start and end tag of a top-level `<script>` or `<style>`.
+fn block_tags(source: &str, span: Span, attributes: Span, content: Span) -> [Tag; 2] {
+    let last_end = attributes.start + attributes.source_text(source).trim_end().len() as u32;
+    let start = Tag {
+        kind: TagKind::Start,
+        start: span.start,
+        gap: Span::new(last_end, attributes.end),
+    };
+    let name_len = attributes.start - span.start - 1;
+    let end = end_tag(Span::new(content.end, span.end), name_len as usize);
+    [start, end]
 }
 
-fn report_if_needed(
-    ctx: &mut LintContext<'_>,
-    data: BracketData,
-    expected: usize,
-    can_fix_add_linebreak: bool,
-) {
-    if data.actual == expected {
+fn check_tag(ctx: &mut LintContext<'_>, options: &Options, tag: &Tag) {
+    let source = ctx.source;
+    let line_breaks = |span: Span| span.source_text(source).matches('\n').count();
+    let is_multiline = line_breaks(Span::new(tag.start, tag.gap.start)) > 0;
+    let expected = usize::from(options.expects_line_break(tag.kind, is_multiline));
+    let actual = line_breaks(tag.gap);
+    // A line break inside an end tag makes no sense, so only remove them there.
+    if actual == expected || (tag.kind == TagKind::End && expected > 0) {
         return;
     }
-
-    let message = format!(
-        "Expected {} before closing bracket, but {} found.",
-        phrase(expected),
-        phrase(data.actual)
-    );
-    if expected > 0 && !can_fix_add_linebreak {
-        ctx.diagnostic(message, data.report_span);
-        return;
-    }
-
     ctx.diagnostic_with_fix(
-        message,
-        data.report_span,
+        format!(
+            "Expected {} before closing bracket, but {} found.",
+            describe(expected),
+            describe(actual)
+        ),
+        tag.gap,
         Fix {
-            span: data.replace_span,
+            span: tag.gap,
             replacement: "\n".repeat(expected),
         },
     );
 }
 
-fn phrase(line_breaks: usize) -> String {
+fn describe(line_breaks: usize) -> String {
     match line_breaks {
         0 => "no line breaks".to_string(),
         1 => "1 line break".to_string(),

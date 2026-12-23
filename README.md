@@ -179,7 +179,7 @@ The binary will be at `./target/release/oxvelte`.
 oxvelte lint src/              # lint with recommended rules
 oxvelte lint --json src/       # JSON output
 oxvelte lint --fix src/        # auto-fix where supported
-oxvelte lint --all-rules src/  # run all 78 rules
+oxvelte lint --all-rules src/  # run every rule that isn't deprecated
 oxvelte rules                  # list available rules
 ```
 
@@ -208,7 +208,9 @@ Create `oxvelte.config.json` in your project root:
 
 **Settings** configure framework-specific behavior. The `svelte.kit.files.routes` setting tells SvelteKit-aware rules where your route files live.
 
-Without a config file, oxvelte runs the **recommended** ruleset (same as eslint-plugin-svelte's `flat/recommended`).
+Without a config file, oxvelte runs the **recommended** ruleset (same as eslint-plugin-svelte's `flat/recommended`). A config file adds to it: turn on more rules with a severity, or turn recommended ones `"off"`. A config file that can't be parsed is an error.
+
+Rules that depend on the Svelte version use the installed `svelte` package, or the version in your `package.json`.
 
 ## Custom rules
 
@@ -244,9 +246,9 @@ Full reference — AST shape, `ctx` API, auto-fix, limitations — in [`docs/cus
 
 ## What's implemented
 
-- **78 lint rules** from eslint-plugin-svelte, all ported to Rust
-- **Full Svelte 4 + Svelte 5** template parser (106/106 parser fixture tests)
-- **281 tests passing** (lint rules + parser fixtures)
+- **84 lint rules** ported to Rust, in sync with eslint-plugin-svelte **3.24.1**
+- **Full Svelte 4 + Svelte 5** template parser, including Svelte 5.56 declaration tags (`{const x = ...}`)
+- **Checked against upstream's own fixtures**: message, line, column and fix output. Known differences are listed in [`fixtures/parity-gaps.txt`](fixtures/parity-gaps.txt)
 - **Parallel file processing** via rayon
 - **eslint-disable** / **svelte-ignore** comment directives
 - **Auto-fix** support for fixable rules (`--fix`)

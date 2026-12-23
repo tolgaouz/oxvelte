@@ -1,11 +1,9 @@
-//! `svelte/derived-has-same-inputs-outputs` — require `$derived` stores to use the
-//! same names for inputs and outputs.
+//! `svelte/derived-has-same-inputs-outputs` — derived store callback params should match input names.
 //! 💡 Has suggestion
 
+use super::component_model::store_name;
 use crate::linter::{LintContext, Rule};
-use oxc::ast::ast::{Argument, BindingPattern, Expression};
-use oxc::ast::AstKind;
-use oxc::span::Span;
+use oxc::ast::ast::{Argument, ArrayExpressionElement, BindingPattern};
 
 pub struct DerivedHasSameInputsOutputs;
 
@@ -19,59 +17,49 @@ impl Rule for DerivedHasSameInputsOutputs {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let Some(semantic) = ctx.instance_semantic else {
+        let Some(component) = ctx.component_model() else {
             return;
         };
-        let content_offset = ctx.instance_content_offset;
-
-        for node in semantic.nodes().iter() {
-            let AstKind::CallExpression(ce) = node.kind() else {
-                continue;
-            };
-            let Expression::Identifier(callee) = &ce.callee else {
-                continue;
-            };
-            if callee.name != "derived" {
+        for (call, name) in component.store_calls() {
+            if name != "derived" {
                 continue;
             }
-            // derived(store, ({$store}) => ...)
-            let store_name = ce.arguments.first().and_then(|a| match a {
-                Argument::Identifier(id) => Some(id.name.as_str()),
-                _ => None,
-            });
-            let Some(store_name) = store_name else {
+            let params = match call.arguments.get(1) {
+                Some(Argument::ArrowFunctionExpression(arrow)) => &arrow.params,
+                Some(Argument::FunctionExpression(function)) => &function.params,
+                _ => continue,
+            };
+            let Some(param) = params
+                .items
+                .first()
+                .filter(|param| param.initializer.is_none())
+            else {
                 continue;
             };
-            let param_name = ce.arguments.get(1).and_then(|a| match a {
-                Argument::ArrowFunctionExpression(arr) => param_binding_name(&arr.params.items),
-                Argument::FunctionExpression(f) => param_binding_name(&f.params.items),
-                _ => None,
-            });
-            let Some(param_name) = param_name else {
-                continue;
+            let mut check = |store: &str, pattern: &BindingPattern<'_>| {
+                let BindingPattern::BindingIdentifier(id) = pattern else {
+                    return;
+                };
+                if store_name(&id.name) == Some(store) {
+                    return;
+                }
+                if let Some(span) = component.source_span(id.span) {
+                    ctx.diagnostic(format!("The argument name should be '${store}'."), span);
+                }
             };
-            let expected = format!("${}", store_name);
-            // If the param matches the expected $-prefixed name OR the store's
-            // own name, accept.
-            if param_name == expected.as_str() || param_name == store_name {
-                continue;
+            match (&call.arguments[0], &param.pattern) {
+                (Argument::Identifier(store), pattern) => check(&store.name, pattern),
+                (Argument::ArrayExpression(stores), BindingPattern::ArrayPattern(names)) => {
+                    for (store, name) in stores.elements.iter().zip(&names.elements) {
+                        if let (ArrayExpressionElement::Identifier(store), Some(name)) =
+                            (store, name.as_binding_pattern())
+                        {
+                            check(&store.name, name);
+                        }
+                    }
+                }
+                _ => {}
             }
-            let s = content_offset + callee.span.start;
-            let e = content_offset + callee.span.end + 1;
-            ctx.diagnostic(
-                format!("The argument name should be '{}'.", expected),
-                Span::new(s, e),
-            );
         }
-    }
-}
-
-fn param_binding_name<'a>(
-    params: &'a oxc::allocator::Vec<'a, oxc::ast::ast::FormalParameter<'a>>,
-) -> Option<&'a str> {
-    let p = params.first()?;
-    match &p.pattern {
-        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
-        _ => None,
     }
 }

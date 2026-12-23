@@ -1,8 +1,15 @@
 //! `svelte/sort-attributes` — enforce attribute sorting order.
 //! 🔧 Fixable
 
+use super::name_pattern::NamePattern;
 use crate::ast::{Attribute, DirectiveKind, TemplateNode};
-use crate::linter::{walk_template_nodes, LintContext, Rule};
+use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
+use crate::parser::template::parse_tag_attributes;
+use oxc::span::Span;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::rc::Rc;
 
 pub struct SortAttributes;
 
@@ -15,131 +22,110 @@ impl Rule for SortAttributes {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let order_rules = parse_order_config(&ctx.config.options);
-
+    fn run(&self, ctx: &mut LintContext) {
+        let Some(order) = Order::cached(ctx.config.options.as_ref()) else {
+            return;
+        };
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             if let TemplateNode::Element(el) = node {
-                let mut groups: Vec<Vec<String>> = vec![vec![]];
-                for attr in &el.attributes {
-                    match attr {
-                        Attribute::NormalAttribute { name, .. } => {
-                            groups.last_mut().unwrap().push(name.clone());
-                        }
-                        Attribute::Directive { kind, name, .. } => {
-                            let prefix = directive_prefix(kind);
-                            let full_name = format!("{}:{}", prefix, name);
-                            groups.last_mut().unwrap().push(full_name);
-                        }
-                        Attribute::Spread { .. } => {
-                            groups.push(vec![]);
-                        }
-                    }
-                }
-
-                let msg = |a: &str, b: &str| format!("Attribute '{}' should go before '{}'.", a, b);
-                for group in &groups {
-                    let mut seen = std::collections::HashSet::new();
-                    if group.iter().any(|n| !seen.insert(n.as_str())) {
-                        continue;
-                    }
-
-                    if order_rules.is_empty() {
-                        fn cat(n: &str) -> u8 {
-                            if n == "this" || n == "bind:this" {
-                                return 0;
-                            }
-                            if n == "slot" || n == "name" || n == "id" {
-                                return 1;
-                            }
-                            if n.starts_with("class:") || n.starts_with("style:") {
-                                return 2;
-                            }
-                            if n.starts_with("bind:") || n.starts_with("on:") {
-                                return 3;
-                            }
-                            if n.starts_with("use:") {
-                                return 4;
-                            }
-                            if n.starts_with("transition:") {
-                                return 5;
-                            }
-                            if n.starts_with("in:") || n.starts_with("out:") {
-                                return 6;
-                            }
-                            if n.starts_with("animate:") {
-                                return 7;
-                            }
-                            if n.starts_with("let:") {
-                                return 8;
-                            }
-                            2
-                        }
-                        fn sub_cat(n: &str) -> u8 {
-                            if n.starts_with("bind:") {
-                                0
-                            } else if n.starts_with("on:") {
-                                1
-                            } else if n == "style" {
-                                2
-                            } else if n.starts_with("style:") {
-                                3
-                            } else if n == "class" {
-                                4
-                            } else if n.starts_with("class:") {
-                                5
-                            } else {
-                                0
-                            }
-                        }
-                        for w in group.windows(2) {
-                            let (c0, c1) = (cat(&w[0]), cat(&w[1]));
-                            if c0 > c1 {
-                                ctx.diagnostic(msg(&w[1], &w[0]), el.span);
-                            }
-                            if c0 == c1
-                                && sub_cat(&w[0]) == sub_cat(&w[1])
-                                && !(w[0].starts_with("style:") && w[1].starts_with("style:"))
-                                && w[0].to_lowercase() > w[1].to_lowercase()
-                            {
-                                ctx.diagnostic(msg(&w[1], &w[0]), el.span);
-                            }
-                        }
-                    } else {
-                        let positions: Vec<Option<usize>> = group
-                            .iter()
-                            .map(|n| find_order_position(n, &order_rules))
-                            .collect();
-                        let (mut last_pos, mut last_idx) = (None, 0);
-                        for i in 0..group.len() {
-                            if let Some(pos) = positions[i] {
-                                if last_pos.map_or(false, |p| pos < p) {
-                                    ctx.diagnostic(msg(&group[i], &group[last_idx]), el.span);
-                                }
-                                last_pos = Some(pos);
-                                last_idx = i;
-                            }
-                        }
-                        for rule in &order_rules {
-                            if rule.sort != "alphabetical" {
-                                continue;
-                            }
-                            let matched: Vec<&str> = group
-                                .iter()
-                                .filter(|n| matches_pattern(n, &rule.patterns))
-                                .map(|s| s.as_str())
-                                .collect();
-                            for w in matched.windows(2) {
-                                if w[0].to_lowercase() > w[1].to_lowercase() {
-                                    ctx.diagnostic(msg(w[1], w[0]), el.span);
-                                }
-                            }
-                        }
-                    }
-                }
+                check(ctx, &order, &el.attributes);
             }
         });
+
+        let ast = ctx.ast;
+        let scripts = [&ast.module, &ast.instance].into_iter().flatten();
+        for attrs_span in scripts
+            .map(|script| script.attrs_span)
+            .chain(ast.css.iter().map(|style| style.attrs_span))
+        {
+            let attributes = parse_tag_attributes(ctx.source, attrs_span);
+            check(ctx, &order, &attributes);
+        }
     }
+}
+
+/// An attribute's span and sort key. Spread attributes have no key.
+type KeyedAttribute = (Span, Option<String>);
+
+fn keyed(attribute: &Attribute) -> KeyedAttribute {
+    match attribute {
+        // The name of a `{ shorthand }` includes the whitespace around it.
+        Attribute::NormalAttribute { name, span, .. } => (*span, Some(name.trim().to_string())),
+        Attribute::Directive {
+            kind,
+            name,
+            modifiers,
+            span,
+            ..
+        } => {
+            let mut key = format!("{}:{name}", directive_prefix(kind));
+            if !matches!(kind, DirectiveKind::StyleDirective) {
+                key.extend(modifiers.iter().map(|modifier| format!("|{modifier}")));
+            }
+            (*span, Some(key))
+        }
+        Attribute::Spread { span } => (*span, None),
+    }
+}
+
+fn check(ctx: &mut LintContext, order: &Order, attributes: &[Attribute]) {
+    let attributes: Vec<KeyedAttribute> = attributes.iter().map(keyed).collect();
+    // Key and rank of each attribute the order applies to.
+    let ranked: Vec<Option<(&str, usize)>> = attributes
+        .iter()
+        .map(|(_, key)| {
+            let key = key.as_deref()?;
+            Some((key, order.rank(key)?))
+        })
+        .collect();
+    let mut sorted: Vec<usize> = Vec::new();
+    for (index, current) in ranked.iter().enumerate() {
+        let Some(current) = current else {
+            continue;
+        };
+        let is_misplaced = |previous: &usize| {
+            ranked[*previous].is_some_and(|previous| order.compare(previous, *current).is_gt())
+        };
+        let Some(previous) = sorted.iter().copied().find(is_misplaced) else {
+            sorted.push(index);
+            continue;
+        };
+        // Moving an attribute across a spread could change which value wins.
+        let after_spread = attributes[..index]
+            .iter()
+            .rposition(|(_, key)| key.is_none())
+            .map_or(0, |spread| spread + 1);
+        let previous = if previous >= after_spread {
+            Some(previous)
+        } else {
+            (after_spread..index).find(is_misplaced)
+        };
+        if let Some(previous) = previous {
+            report(ctx, &attributes, index, previous);
+        }
+    }
+}
+
+fn report(ctx: &mut LintContext, attributes: &[KeyedAttribute], index: usize, previous: usize) {
+    let key = |i: usize| attributes[i].1.as_deref().unwrap_or_default();
+    let message = format!(
+        "Attribute '{}' should go before '{}'.",
+        key(index),
+        key(previous)
+    );
+    // Rotate the attribute to the front, keeping the whitespace between attributes in place.
+    let span = attributes[index].0;
+    let mut replacement = span.source_text(ctx.source).to_string();
+    for pair in attributes[previous..=index].windows(2) {
+        let (moved, next) = (pair[0].0, pair[1].0);
+        replacement.push_str(Span::new(moved.end, next.start).source_text(ctx.source));
+        replacement.push_str(moved.source_text(ctx.source));
+    }
+    let fix = Fix {
+        span: Span::new(attributes[previous].0.start, span.end),
+        replacement,
+    };
+    ctx.diagnostic_with_fix(message, span, fix);
 }
 
 fn directive_prefix(kind: &DirectiveKind) -> &'static str {
@@ -157,106 +143,122 @@ fn directive_prefix(kind: &DirectiveKind) -> &'static str {
     }
 }
 
-struct OrderRule {
-    patterns: Vec<String>,
-    sort: String,
+fn default_order() -> Value {
+    json!([
+        "this",
+        "bind:this",
+        "id",
+        "name",
+        "slot",
+        { "match": "/^--/u", "sort": "alphabetical" },
+        ["style", "/^style:/u"],
+        "class",
+        { "match": "/^class:/u", "sort": "alphabetical" },
+        {
+            "match": ["!/:/u", "!/^(?:this|id|name|style|class)$/u", "!/^--/u"],
+            "sort": "alphabetical"
+        },
+        ["/^bind:/u", "!bind:this", "/^on:/u"],
+        { "match": "/^use:/u", "sort": "alphabetical" },
+        { "match": "/^transition:/u", "sort": "alphabetical" },
+        { "match": "/^in:/u", "sort": "alphabetical" },
+        { "match": "/^out:/u", "sort": "alphabetical" },
+        { "match": "/^animate:/u", "sort": "alphabetical" },
+        { "match": "/^let:/u", "sort": "alphabetical" }
+    ])
 }
 
-fn parse_order_config(options: &Option<serde_json::Value>) -> Vec<OrderRule> {
-    let Some(order) = options
-        .as_ref()
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|o| o.get("order"))
-        .and_then(|o| o.as_array())
-    else {
-        return vec![];
-    };
-    order
-        .iter()
-        .filter_map(|entry| match entry {
-            serde_json::Value::String(p) => Some(OrderRule {
-                patterns: vec![p.clone()],
-                sort: "ignore".to_string(),
-            }),
-            serde_json::Value::Array(arr) => {
-                let pats: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                Some(OrderRule {
-                    patterns: pats,
-                    sort: "ignore".to_string(),
-                })
-            }
-            serde_json::Value::Object(obj) => {
-                let pats = obj
-                    .get("match")
-                    .and_then(|m| m.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(OrderRule {
-                    patterns: pats,
-                    sort: obj
-                        .get("sort")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("alphabetical")
-                        .to_string(),
-                })
-            }
-            _ => None,
-        })
-        .collect()
+/// The `order` option and its compiled form.
+type CachedOrder = (Option<Value>, Option<Rc<Order>>);
+
+struct Order(Vec<Group>);
+
+struct Group {
+    patterns: Vec<Pattern>,
+    is_alphabetical: bool,
 }
 
-fn find_order_position(name: &str, rules: &[OrderRule]) -> Option<usize> {
-    rules
-        .iter()
-        .position(|r| matches_pattern(name, &r.patterns))
+struct Pattern {
+    is_negative: bool,
+    matcher: NamePattern,
 }
 
-fn matches_pattern(name: &str, patterns: &[String]) -> bool {
-    if patterns
-        .iter()
-        .any(|p| p.starts_with('!') && matches_single_pattern(name, &p[1..]))
-    {
-        return false;
-    }
-    patterns
-        .iter()
-        .any(|p| !p.starts_with('!') && matches_single_pattern(name, p))
-}
-
-fn matches_single_pattern(name: &str, pattern: &str) -> bool {
-    if !pattern.starts_with('/') {
-        return pattern == name;
-    }
-    let inner = pattern.trim_start_matches('/');
-    let inner = inner.rsplit_once('/').map(|(p, _)| p).unwrap_or(inner);
-    if inner.starts_with('^') {
-        let prefix = inner[1..].trim_end_matches('$');
-        if prefix.starts_with("(?:") || prefix.contains('|') || prefix.contains('[') {
-            return inner
-                .strip_prefix("^(?:")
-                .and_then(|r| r.strip_suffix(")$"))
-                .map_or(false, |alts| alts.split('|').any(|a| a == name));
+impl Order {
+    /// Compiling the patterns is much slower than linting a file, so keep the last order.
+    fn cached(options: Option<&Value>) -> Option<Rc<Self>> {
+        thread_local! {
+            static LAST: RefCell<Option<CachedOrder>> =
+                const { RefCell::new(None) };
         }
-        return name.starts_with(prefix);
+        let order = options.and_then(|v| v.pointer("/0/order"));
+        LAST.with_borrow_mut(|last| match last {
+            Some((key, compiled)) if key.as_ref() == order => compiled.clone(),
+            _ => {
+                let compiled = match order {
+                    Some(order) => Self::parse(order),
+                    None => Self::parse(&default_order()),
+                }
+                .map(Rc::new);
+                *last = Some((order.cloned(), compiled.clone()));
+                compiled
+            }
+        })
     }
-    if inner == ":" || inner == ":/u" {
-        return name.contains(':');
+
+    /// `None` if a pattern isn't supported, since a partial order would report wrongly.
+    fn parse(order: &Value) -> Option<Self> {
+        let groups = order.as_array()?.iter().map(Group::parse);
+        groups.collect::<Option<_>>().map(Self)
     }
-    if inner.starts_with('!') {
-        let check = &inner[1..];
-        return if check == ":" {
-            !name.contains(':')
-        } else {
-            !name.starts_with(check)
+
+    /// Position of the first group `key` belongs to.
+    fn rank(&self, key: &str) -> Option<usize> {
+        self.0.iter().position(|group| group.matches(key))
+    }
+
+    fn compare(&self, (a, rank_a): (&str, usize), (b, rank_b): (&str, usize)) -> Ordering {
+        rank_a.cmp(&rank_b).then_with(|| {
+            if self.0[rank_a].is_alphabetical {
+                a.cmp(b)
+            } else {
+                Ordering::Equal
+            }
+        })
+    }
+}
+
+impl Group {
+    fn parse(option: &Value) -> Option<Self> {
+        let patterns = option.get("match").unwrap_or(option);
+        let patterns = match patterns {
+            Value::Array(patterns) => patterns.iter().map(Pattern::parse).collect(),
+            pattern => Pattern::parse(pattern).map(|pattern| vec![pattern]),
         };
+        Some(Self {
+            patterns: patterns?,
+            is_alphabetical: option.get("sort").and_then(Value::as_str) == Some("alphabetical"),
+        })
     }
-    false
+
+    /// Later patterns override earlier ones. A leading negative pattern starts from "matches".
+    fn matches(&self, key: &str) -> bool {
+        let mut result = self.patterns.first().is_some_and(|p| p.is_negative);
+        for pattern in &self.patterns {
+            if result == pattern.is_negative && pattern.matcher.matches(key) {
+                result = !result;
+            }
+        }
+        result
+    }
+}
+
+impl Pattern {
+    fn parse(pattern: &Value) -> Option<Self> {
+        let pattern = pattern.as_str()?;
+        let positive = pattern.strip_prefix('!');
+        Some(Self {
+            is_negative: positive.is_some(),
+            matcher: NamePattern::parse(positive.unwrap_or(pattern))?,
+        })
+    }
 }

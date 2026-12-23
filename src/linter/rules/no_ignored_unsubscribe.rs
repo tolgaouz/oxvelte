@@ -1,9 +1,9 @@
-//! `svelte/no-ignored-unsubscribe` — disallow ignoring store subscribe return value.
+//! `svelte/no-ignored-unsubscribe` — disallow ignoring the return value of `subscribe()`.
 
 use crate::linter::{LintContext, Rule};
 use oxc::ast::ast::Expression;
 use oxc::ast::AstKind;
-use oxc::span::Span;
+use oxc::span::{GetSpan, Span};
 
 pub struct NoIgnoredUnsubscribe;
 
@@ -12,42 +12,48 @@ impl Rule for NoIgnoredUnsubscribe {
         "svelte/no-ignored-unsubscribe"
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        for (semantic, content_offset) in [
-            ctx.instance_semantic
-                .map(|s| (s, ctx.instance_content_offset)),
-            ctx.module_semantic.map(|s| (s, ctx.module_content_offset)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let nodes = semantic.nodes();
+    fn applies_to_scripts(&self) -> bool {
+        true
+    }
 
-            for node in nodes.iter() {
-                let AstKind::CallExpression(ce) = node.kind() else {
-                    continue;
-                };
-                let Expression::StaticMemberExpression(mem) = &ce.callee else {
-                    continue;
-                };
-                if mem.property.name != "subscribe" {
-                    continue;
-                }
-                // Report only when the call's value is ignored — i.e. its parent is
-                // an `ExpressionStatement` directly. Assignments, declarations,
-                // returns, or being passed as arguments all keep the unsubscribe
-                // function reachable.
-                let parent_kind = nodes.parent_kind(node.id());
-                if !matches!(parent_kind, AstKind::ExpressionStatement(_)) {
-                    continue;
-                }
-                let s = content_offset + ce.span.start;
-                let e = content_offset + ce.span.end;
+    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
+        let Some(component) = ctx.component_model() else {
+            return;
+        };
+        for node in component.semantic().nodes().iter() {
+            let AstKind::ExpressionStatement(statement) = node.kind() else {
+                continue;
+            };
+            // `{store.subscribe(…)}` is not a statement in the source.
+            if component.source_span(statement.span).is_none() {
+                continue;
+            }
+            let Expression::CallExpression(call) = &statement.expression else {
+                continue;
+            };
+            if let Some(span) =
+                subscribe_property(&call.callee).and_then(|span| component.source_span(span))
+            {
                 ctx.diagnostic(
                     "Ignoring returned value of the subscribe method is forbidden.",
-                    Span::new(s, e),
+                    span,
                 );
             }
         }
     }
+}
+
+/// The span of `subscribe` in `store.subscribe`.
+fn subscribe_property(callee: &Expression<'_>) -> Option<Span> {
+    let (name, span) = match callee {
+        Expression::StaticMemberExpression(member) => (member.property.name, member.property.span),
+        Expression::PrivateFieldExpression(member) => (member.field.name, member.field.span),
+        // Upstream only looks at the identifier, so `store[subscribe]` counts too.
+        Expression::ComputedMemberExpression(member) => match &member.expression {
+            Expression::Identifier(id) => (id.name, id.span()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (name == "subscribe").then_some(span)
 }

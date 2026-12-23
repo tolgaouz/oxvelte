@@ -1,60 +1,35 @@
-//! `svelte/prefer-const` — require `const` declarations for variables that are
-//! never reassigned. 🔧 Fixable.
+//! `svelte/prefer-const` — require `const` for variables that are never reassigned.
+//! 🔧 Fixable
 //!
-//! Mirrors ESLint core's `prefer-const`, with the Svelte-specific override:
-//! a declaration whose initializer is one of the configured `excludedRunes`
-//! (`$props`, `$derived` by default) is skipped *as a whole declaration*,
-//! not per-symbol.
-//!
-//! Implementation notes:
-//! - Walks `AstKind::VariableDeclaration` so we can reason about every
-//!   declarator in a single `let`.
-//! - Symbol resolution uses `BindingIdentifier::symbol_id`. References are
-//!   read off the scope-manager's `get_resolved_references`.
-//! - Template writes (`bind:value={x}`, `onclick={() => x = 1}`) are merged
-//!   into the instance-script analysis because Svelte's parser exposes those
-//!   as writes to the same component-scope binding.
-//! - The autofix replaces the `let` keyword with `const`, but only when *every*
-//!   binding in the whole declaration is eligible (matching ESLint core).
-//! - `ignoreReadBeforeAssign` is currently a no-op — implementing it
-//!   faithfully needs read/write-ordering analysis we don't have yet.
+//! A port of ESLint core's `prefer-const`. On top of it, a declaration initialized
+//! by one of the `excludedRunes` (`$props` and `$derived` by default) is skipped as
+//! a whole, and writes in the template count as reassignments.
 
-use crate::ast::{
-    Attribute, AttributeValue, AttributeValuePart, DirectiveKind, Fragment, TemplateNode,
-};
-use crate::linter::walk_template_nodes;
+use crate::linter::component_program::ComponentProgram;
 use crate::linter::{Fix, LintContext, Rule};
 use oxc::ast::ast::{
-    ArrayAssignmentTarget, AssignmentTarget, AssignmentTargetMaybeDefault,
-    AssignmentTargetProperty, BindingPattern, Expression, IdentifierReference, ModuleExportName,
-    ObjectAssignmentTarget, SimpleAssignmentTarget, VariableDeclarationKind,
+    AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty,
+    BindingPattern, Expression, IdentifierReference, ModuleExportName, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc::ast::AstKind;
-use oxc::semantic::{AstNodes, NodeId, Scoping, Semantic, SymbolId};
-use oxc::span::Span;
-use std::collections::HashSet;
+use oxc::semantic::{NodeId, Semantic, SymbolId};
+use oxc::span::{GetSpan, Span};
+use std::collections::{HashMap, HashSet};
 
 pub struct PreferConst;
 
-#[derive(Clone)]
+struct Options {
+    excluded_runes: Vec<String>,
+    /// `destructuring: "all"`: only report a pattern when every binding qualifies.
+    destructuring_all: bool,
+    ignore_read_before_assign: bool,
+}
+
 struct Finding {
     message: String,
     span: Span,
     fix: Option<Fix>,
-}
-
-#[derive(Default)]
-struct SemanticWrites {
-    symbols: HashSet<SymbolId>,
-    unresolved_names: HashSet<String>,
-}
-
-struct CollectFacts<'a> {
-    template_writes: &'a HashSet<String>,
-    external_writes: &'a HashSet<String>,
-    semantic_writes: &'a HashSet<SymbolId>,
-    exported_symbols: &'a HashSet<SymbolId>,
-    skip_exported_props: bool,
 }
 
 impl Rule for PreferConst {
@@ -67,676 +42,492 @@ impl Rule for PreferConst {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
-        let excluded_runes: Vec<String> = opts
-            .and_then(|o| o.get("excludedRunes"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["$props".into(), "$derived".into()]);
-        let destructuring_all = opts
-            .and_then(|o| o.get("destructuring"))
-            .and_then(|v| v.as_str())
-            == Some("all");
-
-        let mut findings: Vec<Finding> = Vec::new();
-        let template_writes = collect_template_writes(ctx);
-        collect_template_findings(ctx, &excluded_runes, destructuring_all, &mut findings);
-
-        let instance_writes = ctx
-            .instance_semantic
-            .map(collect_semantic_writes)
-            .unwrap_or_default();
-        let module_writes = ctx
-            .module_semantic
-            .map(collect_semantic_writes)
-            .unwrap_or_default();
-        let mut module_external_writes = instance_writes.unresolved_names.clone();
-        module_external_writes.extend(template_writes.iter().cloned());
-
-        if let Some(s) = ctx.instance_semantic {
-            let exported_symbols = collect_exported_specifier_symbols(s);
-            let external_writes = HashSet::new();
-            collect(
-                s,
-                ctx.instance_content_offset,
-                &excluded_runes,
-                destructuring_all,
-                CollectFacts {
-                    template_writes: &template_writes,
-                    external_writes: &external_writes,
-                    semantic_writes: &instance_writes.symbols,
-                    exported_symbols: &exported_symbols,
-                    skip_exported_props: true,
-                },
-                &mut findings,
-            );
+        // Without the template there is no way to know what it assigns.
+        let Some(program) = ctx
+            .component_program()
+            .filter(|program| program.has_template)
+        else {
+            return;
+        };
+        let options = Options::from_config(ctx.config.options.as_ref());
+        let instance = ctx.ast.instance.as_ref().map(|script| script.content_span);
+        let findings = Analysis {
+            program: &program,
+            semantic: &program.semantic,
+            options: &options,
+            instance,
+            exported: collect_exported_symbols(&program.semantic),
         }
-        if let Some(s) = ctx.module_semantic {
-            let exported_symbols = collect_exported_specifier_symbols(s);
-            let template_writes = HashSet::new();
-            collect(
-                s,
-                ctx.module_content_offset,
-                &excluded_runes,
-                destructuring_all,
-                CollectFacts {
-                    template_writes: &template_writes,
-                    external_writes: &module_external_writes,
-                    semantic_writes: &module_writes.symbols,
-                    exported_symbols: &exported_symbols,
-                    skip_exported_props: false,
-                },
-                &mut findings,
-            );
-        }
-        for f in findings {
-            match f.fix {
-                Some(fix) => ctx.diagnostic_with_fix(f.message, f.span, fix),
-                None => ctx.diagnostic(f.message, f.span),
+        .collect();
+        for Finding { message, span, fix } in findings {
+            match fix {
+                Some(fix) => ctx.diagnostic_with_fix(message, span, fix),
+                None => ctx.diagnostic(message, span),
             }
         }
     }
 }
 
-fn collect<'a>(
-    semantic: &Semantic<'a>,
-    content_offset: u32,
-    excluded_runes: &[String],
-    destructuring_all: bool,
-    facts: CollectFacts<'_>,
-    findings: &mut Vec<Finding>,
-) {
-    let scoping = semantic.scoping();
-    let nodes = semantic.nodes();
-    for node in semantic.nodes().iter() {
-        let AstKind::VariableDeclaration(vd) = node.kind() else {
-            continue;
+impl Options {
+    fn from_config(options: Option<&serde_json::Value>) -> Self {
+        let option = |key: &str| options?.as_array()?.first()?.get(key);
+        Self {
+            excluded_runes: option("excludedRunes")
+                .and_then(|runes| runes.as_array())
+                .map(|runes| {
+                    runes
+                        .iter()
+                        .filter_map(|rune| rune.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["$props".into(), "$derived".into()]),
+            destructuring_all: option("destructuring").and_then(|v| v.as_str()) == Some("all"),
+            ignore_read_before_assign: option("ignoreReadBeforeAssign")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    fn is_excluded(&self, init: &Expression<'_>) -> bool {
+        let Expression::CallExpression(call) = init else {
+            return false;
         };
-        if vd.kind != VariableDeclarationKind::Let {
-            continue;
-        }
-        if facts.skip_exported_props && is_inside_export_named_decl(nodes, node.id()) {
-            continue;
-        }
+        let name = match &call.callee {
+            Expression::Identifier(id) => &id.name,
+            Expression::StaticMemberExpression(member) => match &member.object {
+                Expression::Identifier(id) => &id.name,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.excluded_runes.iter().any(|rune| rune == name.as_str())
+    }
+}
 
-        // Vendor's whole-declaration short-circuit: if any declarator's init is
-        // a rune from `excludedRunes`, the entire declaration is skipped —
-        // not just the affected declarator.
-        let any_excluded = vd.declarations.iter().any(|d| {
-            d.init
-                .as_ref()
-                .and_then(rune_name)
-                .is_some_and(|rune| excluded_runes.iter().any(|r| r == rune))
-        });
-        if any_excluded {
-            continue;
-        }
+struct Analysis<'s, 'a> {
+    program: &'s ComponentProgram<'a>,
+    semantic: &'s Semantic<'a>,
+    options: &'s Options,
+    /// Where the instance script is in the source.
+    instance: Option<Span>,
+    exported: HashSet<SymbolId>,
+}
 
-        // For each declarator, examine the bindings it introduces.
-        let mut per_declarator: Vec<Vec<(String, Span)>> = Vec::new();
-        let mut total_bindings = 0;
-        let mut total_eligible = 0;
-        for decl in &vd.declarations {
-            // Skip declarators with no initializer — `let x;` cannot be
-            // converted to `const`.
-            if decl.init.is_none() {
-                per_declarator.push(Vec::new());
+/// One `VariableDeclarator` or `AssignmentExpression`, with all variables it writes.
+struct Group {
+    host: Span,
+    declaration: NodeId,
+    is_declarator: bool,
+    /// The identifiers to report, `None` for variables that can't be `const`.
+    identifiers: Vec<Option<(String, Span)>>,
+}
+
+/// A variable declared by `let`.
+struct Variable {
+    symbol: SymbolId,
+    name: String,
+    span: Span,
+    /// The declarator, when it assigns a value.
+    initialized_by: Option<Span>,
+}
+
+impl Analysis<'_, '_> {
+    fn collect(&self) -> Vec<Finding> {
+        let nodes = self.semantic.nodes();
+        let mut groups: Vec<Group> = Vec::new();
+        for node in nodes.iter() {
+            let AstKind::VariableDeclaration(declaration) = node.kind() else {
+                continue;
+            };
+            if declaration.kind != VariableDeclarationKind::Let
+                || self.is_skipped(declaration, nodes.parent_kind(node.id()))
+            {
                 continue;
             }
-            let mut bindings: Vec<(SymbolId, String, Span)> = Vec::new();
-            collect_pattern_bindings(&decl.id, &mut bindings);
-            total_bindings += bindings.len();
-
-            let eligible: Vec<(String, Span)> = bindings
-                .iter()
-                .filter(|(sid, name, _)| {
-                    !facts.exported_symbols.contains(sid)
-                        && !facts.semantic_writes.contains(sid)
-                        && !facts.template_writes.contains(name)
-                        && !facts.external_writes.contains(name)
-                        && !scoping.get_resolved_references(*sid).any(|r| r.is_write())
-                })
-                .map(|(_, name, span)| (name.clone(), *span))
-                .collect();
-            total_eligible += eligible.len();
-
-            // `destructuring: 'all'` requires every binding in the *pattern*
-            // to be eligible before we report. `'any'` (default) reports
-            // whatever's eligible.
-            let pattern_passes = if destructuring_all && bindings.len() > 1 {
-                eligible.len() == bindings.len()
-            } else {
-                !eligible.is_empty()
-            };
-            per_declarator.push(if pattern_passes { eligible } else { Vec::new() });
-        }
-
-        let any_to_report = per_declarator.iter().any(|v| !v.is_empty());
-        if !any_to_report {
-            continue;
-        }
-
-        // Autofix only when every binding in the whole declaration is
-        // eligible (matches ESLint core's behavior — partial declarations
-        // would leave the keyword inconsistent with the un-fixed members).
-        let whole_declaration_eligible = total_bindings > 0 && total_eligible == total_bindings;
-        let let_keyword_span = Span::new(
-            content_offset + vd.span.start,
-            content_offset + vd.span.start + 3,
-        );
-
-        for eligible in &per_declarator {
-            for (name, binding_span) in eligible {
-                let abs_span = Span::new(
-                    content_offset + binding_span.start,
-                    content_offset + binding_span.end,
+            let is_loop_head = is_for_in_or_of(nodes.parent_kind(node.id()));
+            for declarator in &declaration.declarations {
+                let initialized = is_loop_head || declarator.init.is_some();
+                let mut variables = Vec::new();
+                collect_bindings(
+                    &declarator.id,
+                    initialized.then_some(declarator.span),
+                    &mut variables,
                 );
-                let message = format!("'{}' is never reassigned. Use 'const' instead.", name);
-                let fix = whole_declaration_eligible.then(|| Fix {
-                    span: let_keyword_span,
-                    replacement: "const".into(),
-                });
-                findings.push(Finding {
-                    message,
-                    span: abs_span,
-                    fix,
-                });
+                for variable in &variables {
+                    self.add_to_groups(variable, node.id(), &mut groups);
+                }
             }
+        }
+
+        let mut findings = Vec::new();
+        let mut reported_per_declaration: HashMap<NodeId, usize> = HashMap::new();
+        for group in &groups {
+            self.report(group, &mut reported_per_declaration, &mut findings);
+        }
+        findings
+    }
+
+    fn is_skipped(&self, declaration: &VariableDeclaration<'_>, parent: AstKind<'_>) -> bool {
+        match parent {
+            AstKind::ForStatement(_) => return true,
+            // `export let` in the instance script declares a prop, which the parent writes to.
+            AstKind::ExportDeclaration(export) if self.is_in_instance(export.span) => {
+                return true;
+            }
+            _ => {}
+        }
+        declaration
+            .declarations
+            .iter()
+            .filter_map(|declarator| declarator.init.as_ref())
+            .any(|init| self.options.is_excluded(init))
+    }
+
+    fn is_in_instance(&self, span: Span) -> bool {
+        self.program
+            .source_span(span)
+            .zip(self.instance)
+            .is_some_and(|(span, instance)| instance.contains_inclusive(span))
+    }
+
+    fn add_to_groups(&self, variable: &Variable, declaration: NodeId, groups: &mut Vec<Group>) {
+        let identifier = self
+            .identifier_to_report(variable)
+            .map(|span| (variable.name.clone(), span));
+        let assignments = self
+            .semantic
+            .scoping()
+            .get_resolved_references(variable.symbol)
+            .filter(|reference| reference.is_write())
+            .filter_map(|reference| self.assignment_of(reference.node_id()))
+            .map(|assignment| (assignment.span, false));
+        let hosts = variable
+            .initialized_by
+            .map(|declarator| (declarator, true))
+            .into_iter()
+            .chain(assignments);
+        for (host, is_declarator) in hosts {
+            match groups.iter_mut().find(|group| group.host == host) {
+                Some(group) => group.identifiers.push(identifier.clone()),
+                None => groups.push(Group {
+                    host,
+                    declaration,
+                    is_declarator,
+                    identifiers: vec![identifier.clone()],
+                }),
+            }
+        }
+    }
+
+    /// The identifier to report when `variable` should be `const`: its only
+    /// assignment, or its declaration if it is read before that assignment.
+    fn identifier_to_report(&self, variable: &Variable) -> Option<Span> {
+        let scoping = self.semantic.scoping();
+        let nodes = self.semantic.nodes();
+        let scope = scoping.symbol_scope_id(variable.symbol);
+        if self.exported.contains(&variable.symbol) {
+            return None;
+        }
+
+        let mut references: Vec<_> = scoping
+            .get_resolved_references(variable.symbol)
+            .filter(|reference| !reference.is_type())
+            .map(|reference| {
+                let node = reference.node_id();
+                (nodes.kind(node).span(), node, reference.is_write())
+            })
+            .collect();
+        references.sort_by_key(|(span, ..)| span.start);
+
+        let mut writes = references.iter().filter(|(.., is_write)| *is_write);
+        if variable.initialized_by.is_some() {
+            return writes.next().is_none().then_some(variable.span);
+        }
+        let &(writer_span, writer, _) = writes.next()?;
+        if writes.next().is_some() {
+            return None;
+        }
+
+        let assignment = self.assignment_of(writer)?;
+        let writable = nodes.get_node(writer).scope_id() == scope
+            && self.can_become_declaration(assignment)
+            && !self.assigns_other_targets(assignment, variable);
+        if !writable {
+            return None;
+        }
+        let is_read_before = references
+            .iter()
+            .any(|(span, _, is_write)| !is_write && span.start < writer_span.start);
+        match (is_read_before, self.options.ignore_read_before_assign) {
+            (true, true) => None,
+            (true, false) => Some(variable.span),
+            (false, _) => Some(writer_span),
+        }
+    }
+
+    /// The assignment that writes to `reference`, directly or through a pattern.
+    fn assignment_of(&self, reference: NodeId) -> Option<&AssignmentExpression<'_>> {
+        let nodes = self.semantic.nodes();
+        nodes
+            .ancestor_kinds(reference)
+            .find(|kind| {
+                !matches!(
+                    kind,
+                    AstKind::ObjectAssignmentTarget(_)
+                        | AstKind::ArrayAssignmentTarget(_)
+                        | AstKind::AssignmentTargetWithDefault(_)
+                        | AstKind::AssignmentTargetPropertyIdentifier(_)
+                        | AstKind::AssignmentTargetPropertyProperty(_)
+                        | AstKind::AssignmentTargetRest(_)
+                )
+            })
+            .and_then(|kind| match kind {
+                AstKind::AssignmentExpression(assignment) => Some(assignment),
+                _ => None,
+            })
+    }
+
+    /// `x = 1;` can become `const x = 1;`, but `if (a) x = 1;` or `f(x = 1)` can't.
+    fn can_become_declaration(&self, assignment: &AssignmentExpression<'_>) -> bool {
+        let nodes = self.semantic.nodes();
+        let mut ancestors = nodes.ancestor_kinds(assignment.node_id.get());
+        match ancestors.next() {
+            // A template expression like `{x = 1}` isn't a statement.
+            Some(AstKind::ExpressionStatement(statement))
+                if !self.program.is_generated(statement.span.start) => {}
+            _ => return false,
+        }
+        match ancestors.next() {
+            Some(
+                AstKind::FunctionBody(_)
+                | AstKind::Program(_)
+                | AstKind::BlockStatement(_)
+                | AstKind::StaticBlock(_)
+                | AstKind::SwitchCase(_),
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a destructuring assignment also writes to a member expression, a
+    /// parameter or a variable of another scope. Those can't be redeclared.
+    fn assigns_other_targets(
+        &self,
+        assignment: &AssignmentExpression<'_>,
+        variable: &Variable,
+    ) -> bool {
+        let scoping = self.semantic.scoping();
+        let scope = scoping.symbol_scope_id(variable.symbol);
+        let is_outer = |id: &IdentifierReference<'_>| {
+            scoping
+                .get_reference(id.reference_id())
+                .symbol_id()
+                .is_some_and(|symbol| {
+                    scoping.symbol_scope_id(symbol) != scope || self.is_parameter(symbol)
+                })
+        };
+        let assigns_outer = match &assignment.left {
+            AssignmentTarget::ObjectAssignmentTarget(object) => {
+                object.properties.iter().any(|property| match property {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(property) => {
+                        property.init.is_none() && is_outer(&property.binding)
+                    }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(property) => {
+                        matches!(
+                            &property.binding,
+                            AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id)
+                                if is_outer(id)
+                        )
+                    }
+                })
+            }
+            AssignmentTarget::ArrayAssignmentTarget(array) => array
+                .elements
+                .iter()
+                .filter_map(|e| e.as_assignment_target_maybe_default())
+                .any(|element| {
+                    matches!(
+                        element,
+                        AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id)
+                            if is_outer(id)
+                    )
+                }),
+            _ => return false,
+        };
+        assigns_outer || has_member_target(&assignment.left)
+    }
+
+    fn is_parameter(&self, symbol: SymbolId) -> bool {
+        let nodes = self.semantic.nodes();
+        let declaration = self.semantic.scoping().symbol_declaration(symbol);
+        std::iter::once(nodes.kind(declaration))
+            .chain(nodes.ancestor_kinds(declaration))
+            .take_while(|kind| {
+                !matches!(
+                    kind,
+                    AstKind::Function(_)
+                        | AstKind::ArrowFunctionExpression(_)
+                        | AstKind::VariableDeclarator(_)
+                )
+            })
+            .any(|kind| matches!(kind, AstKind::FormalParameter(_)))
+    }
+
+    fn report(
+        &self,
+        group: &Group,
+        reported_per_declaration: &mut HashMap<NodeId, usize>,
+        findings: &mut Vec<Finding>,
+    ) {
+        let reported = group.identifiers.iter().flatten().count();
+        let all_reported = reported == group.identifiers.len();
+        if self.options.destructuring_all && !all_reported {
+            return;
+        }
+        let nodes = self.semantic.nodes();
+        let AstKind::VariableDeclaration(declaration) = nodes.kind(group.declaration) else {
+            return;
+        };
+
+        // `let` can only be replaced once every variable it declares qualifies.
+        let mut can_fix = group.is_declarator
+            && all_reported
+            && (is_for_in_or_of(nodes.parent_kind(group.declaration))
+                || declaration.declarations.iter().all(|d| d.init.is_some()));
+        if declaration.declarations.len() > 1 {
+            let total = reported_per_declaration
+                .entry(group.declaration)
+                .or_default();
+            *total += reported;
+            let declared: usize = declaration
+                .declarations
+                .iter()
+                .map(|declarator| {
+                    let mut variables = Vec::new();
+                    collect_bindings(&declarator.id, None, &mut variables);
+                    variables.len()
+                })
+                .sum();
+            can_fix &= *total == declared;
+        }
+
+        for (name, span) in group.identifiers.iter().flatten() {
+            let (Some(span), Some(declaration)) = (
+                self.program.source_span(*span),
+                self.program.source_span(declaration.span),
+            ) else {
+                continue;
+            };
+            let start = declaration.start;
+            findings.push(Finding {
+                message: format!("'{name}' is never reassigned. Use 'const' instead."),
+                span,
+                fix: can_fix.then(|| Fix {
+                    span: Span::new(start, start + "let".len() as u32),
+                    replacement: "const".into(),
+                }),
+            });
         }
     }
 }
 
-fn is_inside_export_named_decl(nodes: &AstNodes, node_id: NodeId) -> bool {
-    nodes
-        .ancestor_ids(node_id)
-        .any(|ancestor| matches!(nodes.kind(ancestor), AstKind::ExportNamedDeclaration(_)))
+fn is_for_in_or_of(kind: AstKind<'_>) -> bool {
+    matches!(
+        kind,
+        AstKind::ForInStatement(_) | AstKind::ForOfStatement(_)
+    )
 }
 
-fn collect_exported_specifier_symbols<'a>(semantic: &'a Semantic<'a>) -> HashSet<SymbolId> {
-    let scoping = semantic.scoping();
+fn has_member_target(target: &AssignmentTarget<'_>) -> bool {
+    let is_member = |target: &AssignmentTargetMaybeDefault<'_>| match target {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(with_default) => {
+            has_member_target(&with_default.binding)
+        }
+        target => target.as_assignment_target().is_some_and(has_member_target),
+    };
+    match target {
+        AssignmentTarget::ObjectAssignmentTarget(object) => {
+            object.properties.iter().any(|property| {
+                matches!(
+                    property,
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(property)
+                        if is_member(&property.binding)
+                )
+            }) || object
+                .rest
+                .as_ref()
+                .is_some_and(|rest| has_member_target(&rest.target))
+        }
+        AssignmentTarget::ArrayAssignmentTarget(array) => {
+            array
+                .elements
+                .iter()
+                .filter_map(|e| e.as_assignment_target_maybe_default())
+                .any(is_member)
+                || array
+                    .rest
+                    .as_ref()
+                    .is_some_and(|rest| has_member_target(&rest.target))
+        }
+        target => target.is_member_expression(),
+    }
+}
+
+fn collect_bindings(
+    pattern: &BindingPattern<'_>,
+    initialized_by: Option<Span>,
+    variables: &mut Vec<Variable>,
+) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(symbol) = id.symbol_id.get() {
+                variables.push(Variable {
+                    symbol,
+                    name: id.name.to_string(),
+                    span: id.span,
+                    initialized_by,
+                });
+            }
+        }
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                collect_bindings(&property.value, initialized_by, variables);
+            }
+            if let Some(rest) = &object.rest {
+                collect_bindings(&rest.argument, initialized_by, variables);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().filter_map(|e| e.as_binding_pattern()) {
+                collect_bindings(element, initialized_by, variables);
+            }
+            if let Some(rest) = &array.rest {
+                collect_bindings(&rest.argument, initialized_by, variables);
+            }
+        }
+        BindingPattern::AssignmentPattern(assignment) => {
+            collect_bindings(&assignment.left, initialized_by, variables);
+        }
+    }
+}
+
+/// Symbols in `export { a, b }`.
+fn collect_exported_symbols(semantic: &Semantic<'_>) -> HashSet<SymbolId> {
     let mut exported = HashSet::new();
     for node in semantic.nodes().iter() {
-        let AstKind::ExportNamedDeclaration(exp) = node.kind() else {
+        let AstKind::ExportNamedDeclaration(export) = node.kind() else {
             continue;
         };
-        if exp.declaration.is_some() {
-            continue;
-        }
-        for spec in &exp.specifiers {
-            let ModuleExportName::IdentifierReference(local) = &spec.local else {
-                continue;
-            };
-            let Some(reference_id) = local.reference_id.get() else {
-                continue;
-            };
-            if let Some(symbol_id) = scoping.get_reference(reference_id).symbol_id() {
-                exported.insert(symbol_id);
+        for specifier in &export.specifiers {
+            if let ModuleExportName::IdentifierReference(local) = &specifier.local {
+                exported.extend(
+                    semantic
+                        .scoping()
+                        .get_reference(local.reference_id())
+                        .symbol_id(),
+                );
             }
         }
     }
     exported
-}
-
-fn collect_template_findings<'a>(
-    ctx: &LintContext<'a>,
-    excluded_runes: &[String],
-    destructuring_all: bool,
-    findings: &mut Vec<Finding>,
-) {
-    visit_template_expressions(&ctx.ast.html, &mut |text, expression_span| {
-        collect_expression_findings(
-            text,
-            expression_span.start,
-            excluded_runes,
-            destructuring_all,
-            findings,
-        );
-    });
-}
-
-fn collect_expression_findings(
-    text: &str,
-    text_start: u32,
-    excluded_runes: &[String],
-    destructuring_all: bool,
-    findings: &mut Vec<Finding>,
-) {
-    use oxc::allocator::Allocator;
-    use oxc::parser::Parser;
-    use oxc::semantic::SemanticBuilder;
-    use oxc::span::SourceType;
-
-    let alloc = Allocator::default();
-    let wrapper = format!("({});", text);
-    let parsed = Parser::new(&alloc, &wrapper, SourceType::ts()).parse();
-    if !parsed.errors.is_empty() {
-        return;
-    }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-    collect(
-        &semantic,
-        text_start.saturating_sub(1),
-        excluded_runes,
-        destructuring_all,
-        CollectFacts {
-            template_writes: &HashSet::new(),
-            external_writes: &HashSet::new(),
-            semantic_writes: &HashSet::new(),
-            exported_symbols: &HashSet::new(),
-            skip_exported_props: false,
-        },
-        findings,
-    );
-}
-
-fn collect_semantic_writes(semantic: &Semantic<'_>) -> SemanticWrites {
-    let mut writes = SemanticWrites::default();
-    let scoping = semantic.scoping();
-    for node in semantic.nodes().iter() {
-        match node.kind() {
-            AstKind::AssignmentExpression(ae) => {
-                collect_assignment_target_write_facts(&ae.left, scoping, &mut writes);
-            }
-            AstKind::UpdateExpression(ue) => {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &ue.argument {
-                    collect_write_fact(id, scoping, &mut writes);
-                }
-            }
-            _ => {}
-        }
-    }
-    writes
-}
-
-fn collect_template_writes(ctx: &LintContext<'_>) -> HashSet<String> {
-    let mut writes = HashSet::new();
-    walk_template_nodes(&ctx.ast.html, &mut |node| {
-        if let TemplateNode::Element(el) = node {
-            for (idx, attr) in el.attributes.iter().enumerate() {
-                if let Attribute::Directive {
-                    kind: DirectiveKind::Binding,
-                    name,
-                    value,
-                    ..
-                } = attr
-                {
-                    match value {
-                        AttributeValue::True if is_identifier_text(name) => {
-                            writes.insert(name.clone());
-                        }
-                        AttributeValue::Expression(text) => {
-                            if let Some(name) = el
-                                .attribute_expression_ast(idx)
-                                .and_then(bare_identifier_expr)
-                                .or_else(|| {
-                                    let trimmed = text.trim();
-                                    is_identifier_text(trimmed).then_some(trimmed)
-                                })
-                            {
-                                writes.insert(name.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    });
-
-    visit_template_expressions(&ctx.ast.html, &mut |text, _| {
-        collect_expression_writes(text, &mut writes);
-    });
-    writes
-}
-
-fn visit_template_expressions(fragment: &Fragment, visitor: &mut impl FnMut(&str, Span)) {
-    walk_template_nodes(fragment, &mut |node| match node {
-        TemplateNode::Element(el) => {
-            for (idx, attr) in el.attributes.iter().enumerate() {
-                match attr {
-                    Attribute::NormalAttribute { value, .. }
-                    | Attribute::Directive { value, .. } => match value {
-                        AttributeValue::Expression(text) => {
-                            if let Some(span) =
-                                el.attribute_meta.get(idx).and_then(|m| m.expression_span)
-                            {
-                                visitor(text.as_str(), span);
-                            }
-                        }
-                        AttributeValue::Concat(parts) => {
-                            for (part_idx, part) in parts.iter().enumerate() {
-                                let AttributeValuePart::Expression(text) = part else {
-                                    continue;
-                                };
-                                let Some(span) = el
-                                    .attribute_meta
-                                    .get(idx)
-                                    .and_then(|m| m.parts.get(part_idx))
-                                    .and_then(|p| p.expression_span)
-                                else {
-                                    continue;
-                                };
-                                visitor(text.as_str(), span);
-                            }
-                        }
-                        _ => {}
-                    },
-                    Attribute::Spread { .. } => {}
-                }
-            }
-        }
-        TemplateNode::MustacheTag(tag) => visitor(tag.expression.as_str(), tag.expression_span),
-        TemplateNode::RawMustacheTag(tag) => visitor(tag.expression.as_str(), tag.expression_span),
-        TemplateNode::RenderTag(tag) => visitor(tag.expression.as_str(), tag.expression_span),
-        TemplateNode::IfBlock(block) => visitor(block.test.as_str(), block.test_span),
-        TemplateNode::EachBlock(block) => {
-            visitor(block.expression.as_str(), block.expression_span);
-            if let Some(span) = block.key_span {
-                if let Some(key) = &block.key {
-                    visitor(key.as_str(), span);
-                }
-            }
-        }
-        TemplateNode::AwaitBlock(block) => {
-            visitor(block.expression.as_str(), block.expression_span)
-        }
-        TemplateNode::KeyBlock(block) => visitor(block.expression.as_str(), block.expression_span),
-        TemplateNode::Text(_)
-        | TemplateNode::DebugTag(_)
-        | TemplateNode::ConstTag(_)
-        | TemplateNode::SnippetBlock(_)
-        | TemplateNode::Comment(_) => {}
-    });
-}
-
-fn collect_expression_writes(text: &str, writes: &mut HashSet<String>) {
-    use oxc::allocator::Allocator;
-    use oxc::parser::Parser;
-    use oxc::semantic::SemanticBuilder;
-    use oxc::span::SourceType;
-
-    let alloc = Allocator::default();
-    let wrapper = format!("({});", text);
-    let parsed = Parser::new(&alloc, &wrapper, SourceType::ts()).parse();
-    if !parsed.errors.is_empty() {
-        return;
-    }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-    let scoping = semantic.scoping();
-
-    for node in semantic.nodes().iter() {
-        match node.kind() {
-            AstKind::AssignmentExpression(ae) => {
-                collect_assignment_target_writes(&ae.left, scoping, writes);
-            }
-            AstKind::UpdateExpression(ue) => {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &ue.argument {
-                    collect_unresolved_write(id, scoping, writes);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_assignment_target_writes<'a>(
-    target: &'a AssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut HashSet<String>,
-) {
-    match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => {
-            collect_unresolved_write(id, scoping, writes);
-        }
-        AssignmentTarget::ObjectAssignmentTarget(obj) => {
-            collect_object_target_writes(obj, scoping, writes);
-        }
-        AssignmentTarget::ArrayAssignmentTarget(arr) => {
-            collect_array_target_writes(arr, scoping, writes);
-        }
-        _ => {}
-    }
-}
-
-fn collect_assignment_target_write_facts<'a>(
-    target: &'a AssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut SemanticWrites,
-) {
-    match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => {
-            collect_write_fact(id, scoping, writes);
-        }
-        AssignmentTarget::ObjectAssignmentTarget(obj) => {
-            collect_object_target_write_facts(obj, scoping, writes);
-        }
-        AssignmentTarget::ArrayAssignmentTarget(arr) => {
-            collect_array_target_write_facts(arr, scoping, writes);
-        }
-        _ => {}
-    }
-}
-
-fn collect_object_target_writes<'a>(
-    obj: &'a ObjectAssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut HashSet<String>,
-) {
-    for prop in &obj.properties {
-        match prop {
-            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
-                collect_unresolved_write(&p.binding, scoping, writes);
-            }
-            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                collect_maybe_default_writes(&p.binding, scoping, writes);
-            }
-        }
-    }
-    if let Some(rest) = &obj.rest {
-        collect_assignment_target_writes(&rest.target, scoping, writes);
-    }
-}
-
-fn collect_object_target_write_facts<'a>(
-    obj: &'a ObjectAssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut SemanticWrites,
-) {
-    for prop in &obj.properties {
-        match prop {
-            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
-                collect_write_fact(&p.binding, scoping, writes);
-            }
-            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                collect_maybe_default_write_facts(&p.binding, scoping, writes);
-            }
-        }
-    }
-    if let Some(rest) = &obj.rest {
-        collect_assignment_target_write_facts(&rest.target, scoping, writes);
-    }
-}
-
-fn collect_array_target_writes<'a>(
-    arr: &'a ArrayAssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut HashSet<String>,
-) {
-    for el in arr.elements.iter().flatten() {
-        collect_maybe_default_writes(el, scoping, writes);
-    }
-    if let Some(rest) = &arr.rest {
-        collect_assignment_target_writes(&rest.target, scoping, writes);
-    }
-}
-
-fn collect_array_target_write_facts<'a>(
-    arr: &'a ArrayAssignmentTarget<'a>,
-    scoping: &Scoping,
-    writes: &mut SemanticWrites,
-) {
-    for el in arr.elements.iter().flatten() {
-        collect_maybe_default_write_facts(el, scoping, writes);
-    }
-    if let Some(rest) = &arr.rest {
-        collect_assignment_target_write_facts(&rest.target, scoping, writes);
-    }
-}
-
-fn collect_maybe_default_writes<'a>(
-    target: &'a AssignmentTargetMaybeDefault<'a>,
-    scoping: &Scoping,
-    writes: &mut HashSet<String>,
-) {
-    match target {
-        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(with_default) => {
-            collect_assignment_target_writes(&with_default.binding, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id) => {
-            collect_unresolved_write(id, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::ObjectAssignmentTarget(obj) => {
-            collect_object_target_writes(obj, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::ArrayAssignmentTarget(arr) => {
-            collect_array_target_writes(arr, scoping, writes);
-        }
-        _ => {}
-    }
-}
-
-fn collect_maybe_default_write_facts<'a>(
-    target: &'a AssignmentTargetMaybeDefault<'a>,
-    scoping: &Scoping,
-    writes: &mut SemanticWrites,
-) {
-    match target {
-        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(with_default) => {
-            collect_assignment_target_write_facts(&with_default.binding, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id) => {
-            collect_write_fact(id, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::ObjectAssignmentTarget(obj) => {
-            collect_object_target_write_facts(obj, scoping, writes);
-        }
-        AssignmentTargetMaybeDefault::ArrayAssignmentTarget(arr) => {
-            collect_array_target_write_facts(arr, scoping, writes);
-        }
-        _ => {}
-    }
-}
-
-fn collect_unresolved_write(
-    id: &IdentifierReference<'_>,
-    scoping: &Scoping,
-    writes: &mut HashSet<String>,
-) {
-    if scoping
-        .get_reference(id.reference_id())
-        .symbol_id()
-        .is_none()
-    {
-        writes.insert(id.name.to_string());
-    }
-}
-
-fn collect_write_fact(
-    id: &IdentifierReference<'_>,
-    scoping: &Scoping,
-    writes: &mut SemanticWrites,
-) {
-    match scoping.get_reference(id.reference_id()).symbol_id() {
-        Some(symbol_id) => {
-            writes.symbols.insert(symbol_id);
-        }
-        None => {
-            writes.unresolved_names.insert(id.name.to_string());
-        }
-    }
-}
-
-fn bare_identifier_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        _ => None,
-    }
-}
-
-fn is_identifier_text(text: &str) -> bool {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first == '$' || first.is_ascii_alphabetic())
-        && chars.all(|ch| ch == '_' || ch == '$' || ch.is_ascii_alphanumeric())
-}
-
-/// Append every `BindingIdentifier` reachable inside `pat` to `out`, along
-/// with its resolved `SymbolId` and source-span.
-fn collect_pattern_bindings<'a>(pat: &BindingPattern<'a>, out: &mut Vec<(SymbolId, String, Span)>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => {
-            if let Some(sid) = id.symbol_id.get() {
-                out.push((sid, id.name.to_string(), id.span));
-            }
-        }
-        BindingPattern::ObjectPattern(obj) => {
-            for prop in &obj.properties {
-                collect_pattern_bindings(&prop.value, out);
-            }
-            if let Some(rest) = &obj.rest {
-                collect_pattern_bindings(&rest.argument, out);
-            }
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            for el in arr.elements.iter().flatten() {
-                collect_pattern_bindings(el, out);
-            }
-            if let Some(rest) = &arr.rest {
-                collect_pattern_bindings(&rest.argument, out);
-            }
-        }
-        BindingPattern::AssignmentPattern(inner) => {
-            collect_pattern_bindings(&inner.left, out);
-        }
-    }
-}
-
-/// For expressions like `$state(...)`, `$props()`, `$derived(...)`, or the
-/// shorthand `$derived` / `$props.id` accesses, return the leading `$foo` name.
-fn rune_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::CallExpression(ce) => match &ce.callee {
-            Expression::Identifier(id) if id.name.starts_with('$') => Some(id.name.as_str()),
-            Expression::StaticMemberExpression(mem) => {
-                if let Expression::Identifier(id) = &mem.object {
-                    if id.name.starts_with('$') {
-                        return Some(id.name.as_str());
-                    }
-                }
-                None
-            }
-            _ => None,
-        },
-        Expression::Identifier(id) if id.name.starts_with('$') => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(mem) => {
-            if let Expression::Identifier(id) = &mem.object {
-                if id.name.starts_with('$') {
-                    return Some(id.name.as_str());
-                }
-            }
-            None
-        }
-        _ => None,
-    }
 }

@@ -105,7 +105,9 @@ fn collect_task_scheduler_call_spans<'a>(semantic: &'a Semantic<'a>) -> Vec<Span
                             let imported = match &s.imported {
                                 ModuleExportName::IdentifierName(n) => n.name.as_str(),
                                 ModuleExportName::IdentifierReference(n) => n.name.as_str(),
-                                ModuleExportName::StringLiteral(l) => l.value.as_str(),
+                                ModuleExportName::StringLiteral(l) => {
+                                    l.value.as_str().unwrap_or_default()
+                                }
                             };
                             if imported == "tick" {
                                 names.insert(s.local.name.as_str());
@@ -593,7 +595,7 @@ impl<'a, 'ctx> MicrotaskVisitor<'a, 'ctx> {
                     return match init {
                         Expression::ArrowFunctionExpression(arr) => Some(CallableBody {
                             node_id: ancestor_id,
-                            body: CallableBodyKind::Function(&arr.body),
+                            body: CallableBodyKind::Arrow(&arr.body),
                         }),
                         Expression::FunctionExpression(f) => {
                             f.body.as_ref().map(|b| CallableBody {
@@ -636,7 +638,7 @@ impl<'a, 'ctx> MicrotaskVisitor<'a, 'ctx> {
 
         match body.body {
             CallableBodyKind::Block(b) => self.visit_function_body(b),
-            CallableBodyKind::Function(fb) => self.visit_function_body(fb),
+            CallableBodyKind::Arrow(body) => self.visit_arrow_function_body(body),
         }
 
         // Restore — truncate stack in case any visit_* method left dangling pushes (shouldn't).
@@ -659,7 +661,7 @@ struct CallableBody<'a> {
 
 enum CallableBodyKind<'a> {
     Block(&'a FunctionBody<'a>),
-    Function(&'a FunctionBody<'a>),
+    Arrow(&'a oxc::ast::ast::ArrowFunctionBody<'a>),
 }
 
 impl<'a, 'ctx> Visit<'a> for MicrotaskVisitor<'a, 'ctx> {

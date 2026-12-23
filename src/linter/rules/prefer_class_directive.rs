@@ -1,8 +1,12 @@
 //! `svelte/prefer-class-directive` — prefer class directives over ternary class attributes.
 //! 🔧 Fixable
 
-use crate::ast::{Attribute, AttributeValue, AttributeValuePart, TemplateNode};
-use crate::linter::{walk_template_nodes, LintContext, Rule};
+use super::attribute_parts::{merge_edits, value_parts, TemplateExpression, ValuePart};
+use crate::ast::{Attribute, ElementKind, SvelteSpecial, TemplateNode};
+use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
+use oxc::ast::ast::{ConditionalExpression, Expression};
+use oxc::span::{GetSpan, Span};
+use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
 
 pub struct PreferClassDirective;
 
@@ -15,182 +19,265 @@ impl Rule for PreferClassDirective {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let prefer_empty = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.get("prefer"))
-            .and_then(|v| v.as_str())
-            .map(|s| s != "always")
-            .unwrap_or(true);
-        let msg = "Unexpected class using the ternary operator.";
+    fn run(&self, ctx: &mut LintContext) {
+        let options = ctx.config.options.as_ref();
+        let prefer_empty = options.and_then(|v| v.pointer("/0/prefer")?.as_str()) != Some("always");
 
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             let TemplateNode::Element(el) = node else {
                 return;
             };
-            // Components have their own class API; only Svelte special that
-            // renders a real DOM node is `<svelte:element>`.
-            match el.kind() {
-                crate::ast::ElementKind::Html => {}
-                crate::ast::ElementKind::SvelteSpecial(crate::ast::SvelteSpecial::Element) => {}
-                _ => return,
+            if !matches!(
+                el.kind(),
+                ElementKind::Html | ElementKind::SvelteSpecial(SvelteSpecial::Element)
+            ) {
+                return;
             }
-
-            for attr in &el.attributes {
-                let Attribute::NormalAttribute { name, value, span } = attr else {
+            for (idx, attr) in el.attributes.iter().enumerate() {
+                let Attribute::NormalAttribute { name, span, .. } = attr else {
                     continue;
                 };
                 if name != "class" {
                     continue;
                 }
-                match value {
-                    AttributeValue::Expression(expr) => {
-                        if is_simple_class_ternary(expr)
-                            || (!prefer_empty && is_dual_class_ternary(expr))
-                        {
-                            ctx.diagnostic(msg, *span);
-                        }
+                let parts = value_parts(ctx.source, el, idx);
+                for index in 0..parts.len() {
+                    let ValuePart::Mustache {
+                        span: mustache,
+                        expression: Some(expression),
+                    } = parts[index]
+                    else {
+                        continue;
+                    };
+                    let Some(ternary) = ClassTernary::new(&expression) else {
+                        continue;
+                    };
+                    if ternary.can_be_directives(ctx.source, &parts, index, prefer_empty) {
+                        ctx.diagnostic_with_fix(
+                            "Unexpected class using the ternary operator.",
+                            mustache,
+                            ternary.fix(ctx.source, *span, &parts, index),
+                        );
                     }
-                    AttributeValue::Concat(parts) => {
-                        let boundary_ok =
-                            |parts: &[AttributeValuePart], idx: usize, before: bool| -> bool {
-                                let adj = if before {
-                                    idx.checked_sub(1)
-                                } else {
-                                    (idx < parts.len() - 1).then(|| idx + 1)
-                                };
-                                adj.map_or(true, |j| match &parts[j] {
-                                    AttributeValuePart::Static(s) => {
-                                        if before {
-                                            s.is_empty() || s.ends_with(' ')
-                                        } else {
-                                            s.is_empty() || s.starts_with(' ')
-                                        }
-                                    }
-                                    _ => false,
-                                })
-                            };
-                        for (i, part) in parts.iter().enumerate() {
-                            let AttributeValuePart::Expression(expr) = part else {
-                                continue;
-                            };
-                            if is_simple_class_ternary(expr)
-                                && boundary_ok(parts, i, true)
-                                && boundary_ok(parts, i, false)
-                            {
-                                ctx.diagnostic(msg, *span);
-                            } else if !prefer_empty && is_dual_class_ternary(expr) {
-                                let ok = parts.iter().enumerate().all(|(j, p)| {
-                                    j == i
-                                        || match p {
-                                            AttributeValuePart::Expression(e) => {
-                                                e.trim().ends_with(": ''")
-                                                    || e.trim().ends_with(": \"\"")
-                                                    || !e.contains('?')
-                                            }
-                                            _ => true,
-                                        }
-                                });
-                                if ok {
-                                    ctx.diagnostic(msg, *span);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         });
     }
 }
 
-fn is_dual_class_ternary(expr: &str) -> bool {
-    split_ternary(expr.trim()).map_or(false, |(_, t, f)| {
-        is_single_class_name(t) && is_single_class_name(f)
-    })
+/// `test ? 'a' : 'b'` with constant classes.
+struct ClassTernary<'e, 'a> {
+    expression: &'e TemplateExpression<'a>,
+    test: &'a Expression<'a>,
+    when_true: String,
+    when_false: String,
 }
 
-fn is_single_class_name(s: &str) -> bool {
-    let s = s.trim();
-    if s.len() < 3 {
-        return false;
-    }
-    let inner =
-        if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
-            &s[1..s.len() - 1]
-        } else {
-            return false;
+impl<'e, 'a> ClassTernary<'e, 'a> {
+    /// `None` for other expressions, including nested ternaries.
+    fn new(expression: &'e TemplateExpression<'a>) -> Option<Self> {
+        let Expression::ConditionalExpression(ternary) = expression.ast else {
+            return None;
         };
-    !inner.trim().is_empty() && !inner.trim().contains(' ')
+        Some(Self {
+            expression,
+            test: &ternary.test,
+            when_true: constant_string(&ternary.consequent)?,
+            when_false: constant_string(&ternary.alternate)?,
+        })
+    }
+
+    fn can_be_directives(
+        &self,
+        source: &str,
+        parts: &[ValuePart<'_>],
+        index: usize,
+        prefer_empty: bool,
+    ) -> bool {
+        let classes = [&self.when_true, &self.when_false];
+        if prefer_empty && classes.iter().all(|class| !class.trim().is_empty()) {
+            return false;
+        }
+        let after = parts[index + 1..].iter();
+        let before = parts[..index].iter().rev();
+        let joins_next = touches_word(source, after, |text| text.chars().next());
+        let joins_previous = touches_word(source, before, |text| text.chars().next_back());
+        let is_word = |ch: Option<char>| ch.is_some_and(|ch| !ch.is_whitespace());
+        classes.iter().all(|class| {
+            if class.is_empty() {
+                return !(joins_next && joins_previous);
+            }
+            class
+                .trim()
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+                && !(is_word(class.chars().next()) && joins_next)
+                && !(is_word(class.chars().next_back()) && joins_previous)
+        })
+    }
+
+    fn fix(&self, source: &str, attribute: Span, parts: &[ValuePart<'_>], index: usize) -> Fix {
+        let mut directives = Vec::new();
+        let mut space = " ";
+        let test = |negated| {
+            if negated {
+                negate(source, self.expression, self.test)
+            } else {
+                let test = self.test.without_parentheses().span();
+                self.expression.file_span(test).source_text(source).into()
+            }
+        };
+        for (class, negated) in [(&self.when_true, false), (&self.when_false, true)] {
+            if !class.trim().is_empty() {
+                directives.push(format!("class:{}={{{}}}", class.trim(), test(negated)));
+            } else if !class.is_empty() {
+                space = class;
+            }
+        }
+        let directives = directives.join(" ");
+
+        let mut edits = Vec::new();
+        let has_before = trim_neighbours(source, parts[..index].iter().rev(), &mut edits, |text| {
+            text.trim_end()
+        });
+        let has_after = trim_neighbours(source, parts[index + 1..].iter(), &mut edits, |text| {
+            text.trim_start()
+        });
+        if !has_before && !has_after {
+            return Fix {
+                span: attribute,
+                replacement: directives,
+            };
+        }
+        let separator = if has_before && has_after { space } else { "" };
+        edits.push((parts[index].span(), separator.to_string()));
+        edits.push((Span::empty(attribute.end), format!(" {directives}")));
+        merge_edits(source, edits)
+    }
 }
 
-fn unquote_str(s: &str) -> Option<&str> {
-    let s = s.trim();
-    if s.len() < 2 {
-        return None;
-    }
-    let b = s.as_bytes();
-    if (b[0] == b'\'' && b[s.len() - 1] == b'\'') || (b[0] == b'"' && b[s.len() - 1] == b'"') {
-        return Some(&s[1..s.len() - 1]);
-    }
-    if b[0] == b'`' && b[s.len() - 1] == b'`' {
-        let i = &s[1..s.len() - 1];
-        if !i.contains("${") {
-            return Some(i);
+/// Remove the whitespace next to the ternary. Returns whether any other content is left.
+fn trim_neighbours<'p>(
+    source: &str,
+    parts: impl Iterator<Item = &'p ValuePart<'p>>,
+    edits: &mut Vec<(Span, String)>,
+    trim: impl Fn(&str) -> &str,
+) -> bool {
+    for part in parts {
+        let ValuePart::Literal(span) = part else {
+            return true;
+        };
+        let text = span.source_text(source);
+        let trimmed = trim(text);
+        if trimmed != text {
+            edits.push((*span, trimmed.to_string()));
+        }
+        if !trimmed.is_empty() {
+            return true;
         }
     }
-    None
+    false
 }
 
-fn split_ternary(expr: &str) -> Option<(&str, &str, &str)> {
-    let bytes = expr.as_bytes();
-    let (mut depth, mut q, mut c, mut i) = (0i32, None, None, 0);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b'\'' | b'"' | b'`' => {
-                let qt = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    } else if bytes[i] == qt {
-                        break;
-                    }
-                    i += 1;
+/// Whether the closest character in `parts` is, or may be, part of a class name.
+fn touches_word<'p>(
+    source: &str,
+    parts: impl Iterator<Item = &'p ValuePart<'p>>,
+    closest: impl Fn(&str) -> Option<char>,
+) -> bool {
+    for part in parts {
+        let Some(strings) = possible_strings(source, part) else {
+            return true;
+        };
+        if let Some(ch) = strings.iter().find_map(|text| closest(text)) {
+            return !ch.is_whitespace();
+        }
+    }
+    false
+}
+
+/// Every string `part` can evaluate to, or `None` if unknown.
+fn possible_strings(source: &str, part: &ValuePart<'_>) -> Option<Vec<String>> {
+    let expression = match part {
+        ValuePart::Literal(span) => return Some(vec![span.source_text(source).to_string()]),
+        ValuePart::Mustache { expression, .. } => expression.as_ref()?.ast,
+    };
+    let mut strings = Vec::new();
+    match expression {
+        Expression::ConditionalExpression(ternary) => ternary_strings(ternary, &mut strings)?,
+        _ => strings.push(constant_string(expression)?),
+    }
+    Some(strings)
+}
+
+fn ternary_strings(ternary: &ConditionalExpression<'_>, out: &mut Vec<String>) -> Option<()> {
+    for branch in [&ternary.consequent, &ternary.alternate] {
+        match branch.without_parentheses() {
+            Expression::ConditionalExpression(nested) => ternary_strings(nested, out)?,
+            branch => out.push(constant_string(branch)?),
+        }
+    }
+    Some(())
+}
+
+/// The value of a string built only from string literals.
+fn constant_string(expression: &Expression<'_>) -> Option<String> {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => Some(literal.value.as_str()?.to_string()),
+        Expression::TemplateLiteral(template) => {
+            let mut text = String::new();
+            for (i, quasi) in template.quasis.iter().enumerate() {
+                text.push_str(quasi.value.cooked?.as_str()?);
+                if let Some(expression) = template.expressions.get(i) {
+                    text.push_str(&constant_string(expression)?);
                 }
             }
-            b'?' if depth == 0 && q.is_none() => q = Some(i),
-            b':' if depth == 0 && q.is_some() && c.is_none() => c = Some(i),
-            _ => {}
+            Some(text)
         }
-        i += 1;
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            Some(constant_string(&binary.left)? + &constant_string(&binary.right)?)
+        }
+        _ => None,
     }
-    let (q, c) = (q?, c?);
-    Some((
-        expr[..q].trim(),
-        expr[q + 1..c].trim(),
-        expr[c + 1..].trim(),
-    ))
 }
 
-fn is_simple_class_ternary(expr: &str) -> bool {
-    let Some((_, tb, fb)) = split_ternary(expr.trim()) else {
-        return false;
+/// Source of the opposite of `test`.
+fn negate(source: &str, expression: &TemplateExpression<'_>, test: &Expression<'_>) -> String {
+    let test = test.without_parentheses();
+    let text = expression.file_span(test.span()).source_text(source);
+    let needs_parentheses = match test {
+        Expression::BinaryExpression(binary) => {
+            let opposite = match binary.operator {
+                BinaryOperator::Equality => Some("!="),
+                BinaryOperator::StrictEquality => Some("!=="),
+                BinaryOperator::Inequality => Some("=="),
+                BinaryOperator::StrictInequality => Some("==="),
+                _ => None,
+            };
+            if let Some(opposite) = opposite {
+                let start = binary.span.start;
+                let left_len = (binary.left.span().end - start) as usize;
+                let (left, rest) = text.split_at(left_len);
+                return left.to_string() + &rest.replacen(binary.operator.as_str(), opposite, 1);
+            }
+            true
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            let argument = unary.argument.without_parentheses().span();
+            return expression.file_span(argument).source_text(source).into();
+        }
+        Expression::ArrowFunctionExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::ConditionalExpression(_)
+        | Expression::LogicalExpression(_)
+        | Expression::SequenceExpression(_)
+        | Expression::UnaryExpression(_)
+        | Expression::UpdateExpression(_) => true,
+        _ => false,
     };
-    if let (Some(ti), Some(fi)) = (unquote_str(tb), unquote_str(fb)) {
-        let valid = |s: &str| {
-            !s.is_empty()
-                && s.chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        };
-        (fi.trim().is_empty() && valid(ti.trim())) || (ti.trim().is_empty() && valid(fi.trim()))
+    if needs_parentheses {
+        format!("!({text})")
     } else {
-        false
+        format!("!{text}")
     }
 }

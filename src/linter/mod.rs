@@ -1,10 +1,23 @@
 //! Svelte linter. Runs lint rules on a parsed `SvelteAst`.
 
+pub(crate) mod component_program;
 pub mod rules;
 
 use crate::ast::*;
+use component_program::ComponentProgram;
+use oxc::allocator::Allocator;
 use oxc::span::Span;
-use std::path::Path;
+use rules::component_model::ComponentModel;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
+
+/// oxc only keeps the node list, which rules walk, when asked to.
+pub(crate) fn semantic_builder<'a>() -> oxc::semantic::SemanticBuilder<'a> {
+    oxc::semantic::SemanticBuilder::new().with_build_nodes(true)
+}
 
 /// A lint diagnostic.
 #[derive(Debug, Clone)]
@@ -20,6 +33,29 @@ pub struct LintDiagnostic {
 pub struct Fix {
     pub span: Span,
     pub replacement: String,
+}
+
+/// Apply the fixes attached to `diagnostics` in one pass.
+///
+/// Like ESLint, fixes run in source order and a fix that touches or overlaps an
+/// already applied one is skipped. Lint the result again to pick those up.
+pub fn apply_fixes(source: &str, diagnostics: &[LintDiagnostic]) -> String {
+    let mut fixes: Vec<&Fix> = diagnostics.iter().filter_map(|d| d.fix.as_ref()).collect();
+    fixes.sort_by_key(|fix| (fix.span.start, fix.span.end));
+
+    let mut output = String::with_capacity(source.len());
+    let mut last_end: Option<usize> = None;
+    for fix in fixes {
+        let (start, end) = (fix.span.start as usize, fix.span.end as usize);
+        if last_end.is_some_and(|last| start <= last) {
+            continue;
+        }
+        output.push_str(&source[last_end.unwrap_or(0)..start]);
+        output.push_str(&fix.replacement);
+        last_end = Some(end);
+    }
+    output.push_str(&source[last_end.unwrap_or(0)..]);
+    output
 }
 
 /// Rule configuration loaded from config files.
@@ -42,6 +78,18 @@ impl SvelteVersionInfo {
         self.dependency_ranges
             .iter()
             .any(|range| npm_range_may_include_major(range, major))
+    }
+
+    /// Whether any declared range can resolve to `major.minor` or a later minor
+    /// of the same major.
+    pub fn may_include(&self, major: u8, minor: u32) -> bool {
+        self.dependency_ranges
+            .iter()
+            .flat_map(|range| range.split("||"))
+            .any(|range| {
+                npm_range_segment_may_include_major(range, major)
+                    && pinned_minor(range).is_none_or(|pinned| pinned >= minor)
+            })
     }
 
     pub fn is_unknown(&self) -> bool {
@@ -68,13 +116,11 @@ pub struct LintContext<'a> {
     pub instance_content_offset: u32,
     /// Byte offset in `source` where the module script's content starts.
     pub module_content_offset: u32,
-    /// True iff the instance or module `<script>` block has at least one rune
-    /// call (`$state(…)`, `$derived(…)`, `$effect(…)`, `$props()`, `$bindable()`,
-    /// `$inspect(…)`, `$host()`, or their member forms like `$state.raw(…)` /
-    /// `$effect.root(…)`). Rules that are legacy-only (vendor's
-    /// `runes: [false, 'undetermined']` condition) should early-return when this
-    /// is `true`. When no rune calls are found, this stays `false` — mirroring
-    /// vendor's `undetermined` bucket, which runs both legacy and runes rules.
+    /// Whether the file is in runes mode, decided like `svelte-eslint-parser` and
+    /// the compiler: `.svelte.js` modules always are, `<svelte:options runes>`
+    /// wins for components, and otherwise a rune reference or a top-level `await`
+    /// turns it on. Upstream's `runes: [false, 'undetermined']` rules skip files
+    /// where this is `true`, and `[true, 'undetermined']` rules need it.
     pub is_runes: bool,
     /// True when the root `<svelte:options>` explicitly sets `runes={false}`.
     /// This is distinct from the undetermined state, because some vendor rules
@@ -84,28 +130,16 @@ pub struct LintContext<'a> {
     /// declares a `svelte` dependency. This is the shared signal for upstream
     /// `meta.conditions.svelteVersions` style gates.
     pub svelte_version: SvelteVersionInfo,
+    allocator: Option<&'a Allocator>,
+    component_program: OnceCell<Option<Rc<ComponentProgram<'a>>>>,
+    component_model: OnceCell<Option<Rc<ComponentModel<'a>>>>,
     diagnostics: Vec<LintDiagnostic>,
     current_rule: &'static str,
 }
 
 impl<'a> LintContext<'a> {
     pub fn new(ast: &'a SvelteAst<'a>, source: &'a str) -> Self {
-        Self {
-            ast,
-            source,
-            config: RuleConfig::default(),
-            file_path: None,
-            is_svelte_module: false,
-            instance_semantic: None,
-            module_semantic: None,
-            instance_content_offset: 0,
-            module_content_offset: 0,
-            is_runes: false,
-            runes_explicit_false: false,
-            svelte_version: SvelteVersionInfo::default(),
-            diagnostics: Vec::new(),
-            current_rule: "",
-        }
+        Self::with_config(ast, source, RuleConfig::default())
     }
 
     pub fn with_config(ast: &'a SvelteAst<'a>, source: &'a str, config: RuleConfig) -> Self {
@@ -122,9 +156,22 @@ impl<'a> LintContext<'a> {
             is_runes: false,
             runes_explicit_false: false,
             svelte_version: SvelteVersionInfo::default(),
+            allocator: None,
+            component_program: OnceCell::new(),
+            component_model: OnceCell::new(),
             diagnostics: Vec::new(),
             current_rule: "",
         }
+    }
+
+    /// The scripts and template as one program with one semantic model. Built on
+    /// first use and shared by all rules. `None` when a script doesn't parse.
+    pub(crate) fn component_program(&self) -> Option<Rc<ComponentProgram<'a>>> {
+        self.component_program
+            .get_or_init(|| {
+                ComponentProgram::parse(self.allocator?, self.ast, self.source).map(Rc::new)
+            })
+            .clone()
     }
 
     /// Semantic model for the "primary" script in the current lint mode.
@@ -138,6 +185,24 @@ impl<'a> LintContext<'a> {
     /// Content offset paired with `primary_semantic`.
     pub fn primary_content_offset(&self) -> u32 {
         self.instance_content_offset
+    }
+
+    /// Like [`Self::component_program`], for rules that need `$:` variables,
+    /// `$store` references or the place a template expression is used in.
+    pub(crate) fn component_model(&self) -> Option<Rc<ComponentModel<'a>>> {
+        self.component_model
+            .get_or_init(|| {
+                ComponentModel::build(
+                    self.ast,
+                    self.source,
+                    self.allocator?,
+                    self.instance_semantic,
+                    self.module_semantic,
+                    self.runes_explicit_false,
+                )
+                .map(Rc::new)
+            })
+            .clone()
     }
 
     #[inline]
@@ -192,6 +257,7 @@ pub trait Rule: Send + Sync {
 pub struct Linter {
     rules: Vec<Box<dyn Rule>>,
     has_script_rules: bool,
+    runes: Option<bool>,
 }
 
 enum RuleConfigSource<'a> {
@@ -215,6 +281,7 @@ impl Linter {
         Self {
             rules,
             has_script_rules,
+            runes: None,
         }
     }
     pub fn all() -> Self {
@@ -223,7 +290,32 @@ impl Linter {
         Self {
             rules,
             has_script_rules,
+            runes: None,
         }
+    }
+
+    /// Force runes mode on or off for components, like the `svelteFeatures.runes`
+    /// option of `svelte-eslint-parser`. It wins over `<svelte:options>`.
+    pub fn with_runes(mut self, runes: Option<bool>) -> Self {
+        self.runes = runes;
+        self
+    }
+
+    /// Rules a project runs: the recommended set, or every active rule with
+    /// `all_rules`, adjusted by what the config turns on or off.
+    pub fn for_config(config: &crate::config::OxvelteConfig, all_rules: bool) -> Self {
+        let mut linter = Self::all();
+        linter.rules.retain(|rule| {
+            let name = rule.name();
+            let on_by_default = if all_rules {
+                !rules::is_deprecated(name)
+            } else {
+                rule.is_recommended()
+            };
+            !config.is_rule_off(name) && (on_by_default || config.is_rule_on(name))
+        });
+        linter.has_script_rules = linter.rules.iter().any(|r| r.applies_to_scripts());
+        linter
     }
 
     pub fn with_custom_rules(mut self, rules: Vec<Box<dyn Rule>>) -> Self {
@@ -231,12 +323,6 @@ impl Linter {
             self.has_script_rules || rules.iter().any(|r| r.applies_to_scripts());
         self.rules.extend(rules);
         self
-    }
-
-    /// Remove rules that are set to "off" in the config.
-    pub fn remove_disabled_rules(&mut self, config: &crate::config::OxvelteConfig) {
-        self.rules.retain(|r| !config.is_rule_off(r.name()));
-        self.has_script_rules = self.rules.iter().any(|r| r.applies_to_scripts());
     }
 
     pub fn rules(&self) -> &[Box<dyn Rule>] {
@@ -404,6 +490,7 @@ impl Linter {
                 module: false,
                 lang: if is_ts { Some("ts".to_string()) } else { None },
                 strict_events: false,
+                has_generics: false,
                 span: oxc::span::Span::new(0, source.len() as u32),
                 attrs_span: oxc::span::Span::new(0, 0),
                 content_span: oxc::span::Span::new(0, source.len() as u32),
@@ -500,9 +587,7 @@ impl Linter {
         script_mode: ScriptMode,
         is_svelte_module: bool,
     ) -> Vec<LintDiagnostic> {
-        use oxc::allocator::Allocator;
         use oxc::parser::Parser;
-        use oxc::semantic::SemanticBuilder;
         use oxc::span::SourceType;
 
         let alloc = Allocator::default();
@@ -515,14 +600,14 @@ impl Linter {
                 if is_svelte_module || matches!(script_mode, ScriptMode::ScriptOnly) {
                     s.span.start
                 } else {
-                    script_content_offset(s, source)
+                    s.content_span.start
                 }
             })
             .unwrap_or(0);
         let module_offset = ast
             .module
             .as_ref()
-            .map(|s| script_content_offset(s, source))
+            .map(|s| s.content_span.start)
             .unwrap_or(0);
 
         // Parse each script. On parse error we just leave semantic as None — rules that
@@ -537,7 +622,7 @@ impl Linter {
                 SourceType::mjs()
             };
             let r = Parser::new(&alloc, &s.content, st).parse();
-            if !r.errors.is_empty() {
+            if r.diagnostics.has_errors() {
                 None
             } else {
                 Some(r)
@@ -553,7 +638,7 @@ impl Linter {
                 SourceType::mjs()
             };
             let r = Parser::new(&alloc, &s.content, st).parse();
-            if !r.errors.is_empty() {
+            if r.diagnostics.has_errors() {
                 None
             } else {
                 Some(r)
@@ -561,27 +646,27 @@ impl Linter {
         });
         let instance_semantic = instance_parse
             .as_ref()
-            .map(|p| SemanticBuilder::new().build(&p.program).semantic);
+            .map(|p| crate::linter::semantic_builder().build(&p.program).semantic);
         let module_semantic = module_parse
             .as_ref()
-            .map(|p| SemanticBuilder::new().build(&p.program).semantic);
+            .map(|p| crate::linter::semantic_builder().build(&p.program).semantic);
 
-        let runes_option = detect_runes_option(&ast.html);
-        let is_runes = runes_option == Some(true)
-            || instance_semantic.as_ref().is_some_and(detect_runes)
-            || module_semantic.as_ref().is_some_and(detect_runes);
+        let runes_option = self.runes.or_else(|| detect_runes_option(&ast.html));
         let svelte_version = svelte_version_info_for_file(file_path.as_deref());
 
         let mut ctx = LintContext::with_config(ast, source, RuleConfig::default());
+        ctx.allocator = Some(&alloc);
         ctx.file_path = file_path;
         ctx.is_svelte_module = is_svelte_module;
         ctx.instance_semantic = instance_semantic.as_ref();
         ctx.module_semantic = module_semantic.as_ref();
         ctx.instance_content_offset = instance_offset;
         ctx.module_content_offset = module_offset;
-        ctx.is_runes = is_runes;
         ctx.runes_explicit_false = runes_option == Some(false);
         ctx.svelte_version = svelte_version;
+        ctx.is_runes = is_svelte_module
+            || runes_option
+                .unwrap_or_else(|| matches!(script_mode, ScriptMode::Full) && infers_runes(&ctx));
 
         let mut report_unused_svelte_ignore = false;
         let mut active_rule_names = Vec::new();
@@ -628,50 +713,13 @@ fn is_ts_like_path(file_path: &str) -> bool {
     file_path.ends_with(".ts") || file_path.ends_with(".mts")
 }
 
-/// Byte offset in the original source where a `<script ...>` block's content starts
-/// (i.e. just after the open tag's `>`).
-fn script_content_offset(script: &Script, source: &str) -> u32 {
-    let tag_text = &source[script.span.start as usize..script.span.end as usize];
-    let gt = tag_text.find('>').unwrap_or(0);
-    script.span.start + gt as u32 + 1
-}
-
-/// Svelte 5 runes. A file is runes-mode iff it contains a call expression whose
-/// callee (or, for member forms, its root object) is one of these identifiers.
-/// Matches vendor's `svelteParseContext.runes === true` signal — see
-/// `utils/svelte-context.ts` in `eslint-plugin-svelte`. We conservatively
-/// classify "no rune call" as "undetermined" rather than "legacy", which matches
-/// vendor's default when the parser can't prove the mode.
-const RUNE_NAMES: &[&str] = &[
-    "$state",
-    "$derived",
-    "$effect",
-    "$props",
-    "$bindable",
-    "$inspect",
-    "$host",
-];
-
-fn detect_runes(semantic: &oxc::semantic::Semantic) -> bool {
-    use oxc::ast::ast::Expression;
-    use oxc::ast::AstKind;
-    for node in semantic.nodes().iter() {
-        let AstKind::CallExpression(ce) = node.kind() else {
-            continue;
-        };
-        let root_name: Option<&str> = match &ce.callee {
-            Expression::Identifier(id) => Some(id.name.as_str()),
-            Expression::StaticMemberExpression(mem) => match &mem.object {
-                Expression::Identifier(id) => Some(id.name.as_str()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if root_name.is_some_and(|n| RUNE_NAMES.contains(&n)) {
-            return true;
-        }
-    }
-    false
+/// Runes mode of a component that doesn't set it with `<svelte:options>`.
+fn infers_runes(ctx: &LintContext<'_>) -> bool {
+    let supports_runes = ctx.svelte_version.is_unknown() || ctx.svelte_version.includes_major(5);
+    supports_runes
+        && ctx
+            .component_model()
+            .is_some_and(|component| component.infers_runes())
 }
 
 fn detect_runes_option(fragment: &Fragment<'_>) -> Option<bool> {
@@ -721,22 +769,44 @@ fn bool_literal_value(value: &str) -> Option<bool> {
     }
 }
 
+/// The closest installed `svelte`, or else the closest declared dependency on it.
 fn svelte_version_info_for_file(file_path: Option<&str>) -> SvelteVersionInfo {
-    let Some(file_path) = file_path else {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, SvelteVersionInfo>>> =
+        LazyLock::new(Mutex::default);
+
+    // A relative path has no ancestors above the current directory.
+    let path = file_path.and_then(|path| std::path::absolute(path).ok());
+    let Some(directory) = path.as_deref().and_then(Path::parent) else {
         return SvelteVersionInfo::default();
     };
-    let mut dir = Path::new(file_path).parent().map(Path::to_path_buf);
-    while let Some(current) = dir {
-        let package_path = current.join("package.json");
-        if let Ok(content) = std::fs::read_to_string(&package_path) {
-            let info = svelte_version_info_from_package_json(&content);
-            if !info.is_unknown() {
-                return info;
-            }
-        }
-        dir = current.parent().map(Path::to_path_buf);
+    if let Some(info) = CACHE.lock().unwrap().get(directory) {
+        return info.clone();
     }
-    SvelteVersionInfo::default()
+    let info = directory
+        .ancestors()
+        .map(svelte_version_info_in_directory)
+        .find(|info| !info.is_unknown())
+        .unwrap_or_default();
+    CACHE
+        .lock()
+        .unwrap()
+        .insert(directory.to_path_buf(), info.clone());
+    info
+}
+
+fn svelte_version_info_in_directory(directory: &Path) -> SvelteVersionInfo {
+    let read = |path: &str| std::fs::read_to_string(directory.join(path)).ok();
+    let installed = read("node_modules/svelte/package.json")
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|package| Some(package.get("version")?.as_str()?.to_string()));
+    match installed {
+        Some(version) => SvelteVersionInfo {
+            dependency_ranges: vec![version],
+        },
+        None => read("package.json")
+            .map(|content| svelte_version_info_from_package_json(&content))
+            .unwrap_or_default(),
+    }
 }
 
 fn svelte_version_info_from_package_json(content: &str) -> SvelteVersionInfo {
@@ -748,9 +818,24 @@ fn svelte_version_info_from_package_json(content: &str) -> SvelteVersionInfo {
         .filter_map(|section| json.get(section))
         .filter_map(|section| section.get("svelte"))
         .filter_map(serde_json::Value::as_str)
+        // `catalog:`, `workspace:*` or a git URL says nothing about the version.
+        .filter(|range| {
+            range
+                .split_whitespace()
+                .any(|token| parse_range_token(token).is_some())
+        })
         .map(str::to_string)
         .collect();
     SvelteVersionInfo { dependency_ranges }
+}
+
+/// The minor version of a range that can't move to a later minor: `5.1.0`, `~5.1`.
+fn pinned_minor(range: &str) -> Option<u32> {
+    let version = range.trim().trim_start_matches(['~', '=', 'v']);
+    if !version.starts_with(|ch: char| ch.is_ascii_digit()) || version.contains(' ') {
+        return None;
+    }
+    version.split('.').nth(1)?.parse().ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -911,158 +996,99 @@ fn parse_directives(source: &str) -> Vec<Directive> {
 
     for (line_idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
-        let trimmed_start = line.len() - line.trim_start().len();
-        let trimmed_abs_start = line_start + trimmed_start;
-        let trimmed_abs_end = trimmed_abs_start + trimmed.len();
-        let trimmed_span = Span::new(trimmed_abs_start as u32, trimmed_abs_end as u32);
+        let trimmed_start = line_start + (line.len() - line.trim_start().len());
+        let trimmed_span = Span::new(
+            trimmed_start as u32,
+            (trimmed_start + trimmed.len()) as u32,
+        );
 
-        // --- HTML comments: <!-- svelte-ignore ... --> or <!-- eslint-disable-next-line ... -->
-        if let Some(inner) = extract_html_comment(trimmed) {
-            let inner = inner.trim();
-
-            // <!-- svelte-ignore rule1 rule2 (optional notes) -->
-            if let Some(rest) = inner.strip_prefix("svelte-ignore") {
-                let rules = parse_svelte_ignore_rules(rest.trim());
-                if !rules.is_empty() {
-                    directives.push(Directive::DisableNextLine {
-                        line: line_idx,
-                        rules,
-                        span: trimmed_span,
-                        svelte_ignore: true,
-                    });
-                }
-                line_start += line.len() + 1;
-                continue;
-            }
-
-            // <!-- eslint-disable-next-line rule1, rule2 -->
-            // <!-- oxlint-disable-next-line rule1, rule2 -->
-            // <!-- oxvelte-disable-next-line rule1, rule2 -->
-            for prefix in &[
-                "eslint-disable-next-line",
-                "oxlint-disable-next-line",
-                "oxvelte-disable-next-line",
-            ] {
-                if let Some(rest) = inner.strip_prefix(prefix) {
-                    let rules = parse_rule_list(rest.trim());
-                    directives.push(Directive::DisableNextLine {
-                        line: line_idx,
-                        rules,
-                        span: trimmed_span,
-                        svelte_ignore: false,
-                    });
-                }
-            }
-
-            // <!-- eslint-disable --> / <!-- eslint-enable -->
-            // <!-- eslint-disable rule1, rule2 --> / <!-- eslint-enable rule1, rule2 -->
-            for prefix_base in &["eslint", "oxlint", "oxvelte"] {
-                let disable = format!("{}-disable", prefix_base);
-                let enable = format!("{}-enable", prefix_base);
-
-                if let Some(rest) = inner.strip_prefix(disable.as_str()) {
-                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                        if !rest.trim_start().starts_with("next-line")
-                            && !rest.trim_start().starts_with("line")
-                        {
-                            let rules = parse_rule_list(rest.trim());
-                            directives.push(Directive::DisableBlock {
-                                line: line_idx,
-                                rules,
-                            });
-                        }
-                    }
-                }
-                if let Some(rest) = inner.strip_prefix(enable.as_str()) {
-                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                        let rules = parse_rule_list(rest.trim());
-                        directives.push(Directive::EnableBlock {
-                            line: line_idx,
-                            rules,
-                        });
-                    }
-                }
-            }
-            line_start += line.len() + 1;
-            continue;
-        }
-
-        // --- JS line comments: // eslint-disable-next-line ...
-        if let Some((comment, comment_span)) = extract_js_line_comment(line, line_start) {
-            let comment = comment.trim();
-
-            // // svelte-ignore rule1 rule2
-            if let Some(rest) = comment.strip_prefix("svelte-ignore") {
-                let rules = parse_svelte_ignore_rules(rest.trim());
-                if !rules.is_empty() {
-                    directives.push(Directive::DisableNextLine {
-                        line: line_idx,
-                        rules,
-                        span: comment_span,
-                        svelte_ignore: true,
-                    });
-                }
-                line_start += line.len() + 1;
-                continue;
-            }
-
-            for prefix_base in &["eslint", "oxlint", "oxvelte"] {
-                let dnl = format!("{}-disable-next-line", prefix_base);
-                let dl = format!("{}-disable-line", prefix_base);
-
-                if let Some(rest) = comment.strip_prefix(dnl.as_str()) {
-                    let rules = parse_rule_list(rest.trim());
-                    directives.push(Directive::DisableNextLine {
-                        line: line_idx,
-                        rules,
-                        span: comment_span,
-                        svelte_ignore: false,
-                    });
-                } else if let Some(rest) = comment.strip_prefix(dl.as_str()) {
-                    let rules = parse_rule_list(rest.trim());
-                    directives.push(Directive::DisableLine {
-                        line: line_idx,
-                        rules,
-                    });
-                }
-            }
-        }
-
-        // --- JS block comments: /* eslint-disable */ or /* eslint-enable */
-        if let Some(comment) = extract_js_block_comment(trimmed) {
-            let comment = comment.trim();
-            for prefix_base in &["eslint", "oxlint", "oxvelte"] {
-                let disable = format!("{}-disable", prefix_base);
-                let enable = format!("{}-enable", prefix_base);
-
-                // Must match "eslint-disable" but NOT "eslint-disable-next-line" or "eslint-disable-line"
-                if let Some(rest) = comment.strip_prefix(disable.as_str()) {
-                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                        if !rest.trim_start().starts_with("next-line")
-                            && !rest.trim_start().starts_with("line")
-                        {
-                            let rules = parse_rule_list(rest.trim());
-                            directives.push(Directive::DisableBlock {
-                                line: line_idx,
-                                rules,
-                            });
-                        }
-                    }
-                } else if let Some(rest) = comment.strip_prefix(enable.as_str()) {
-                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                        let rules = parse_rule_list(rest.trim());
-                        directives.push(Directive::EnableBlock {
-                            line: line_idx,
-                            rules,
-                        });
-                    }
-                }
-            }
+        let whole_line =
+            extract_html_comment(trimmed).or_else(|| extract_js_block_comment(trimmed));
+        if let Some(comment) = whole_line {
+            parse_directive_comment(comment.trim(), line_idx, trimmed_span, &mut directives);
+        } else if let Some((comment, span)) = extract_js_line_comment(line, line_start) {
+            parse_directive_comment(comment.trim(), line_idx, span, &mut directives);
         }
         line_start += line.len() + 1;
     }
 
     directives
+}
+
+fn parse_directive_comment(
+    comment: &str,
+    line: usize,
+    span: Span,
+    directives: &mut Vec<Directive>,
+) {
+    // svelte-ignore rule1 rule2 (optional notes)
+    if let Some(rest) = comment.strip_prefix("svelte-ignore") {
+        let rules = parse_svelte_ignore_rules(rest.trim());
+        if !rules.is_empty() {
+            directives.push(Directive::DisableNextLine {
+                line,
+                rules,
+                span,
+                svelte_ignore: true,
+            });
+        }
+        return;
+    }
+
+    let Some(rest) = ["eslint", "oxlint", "oxvelte"]
+        .iter()
+        .find_map(|tool| comment.strip_prefix(tool))
+    else {
+        return;
+    };
+    let (keyword, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    let rules = || parse_rule_list(rest);
+    match keyword {
+        "-disable-next-line" => directives.push(Directive::DisableNextLine {
+            line,
+            rules: rules(),
+            span,
+            svelte_ignore: false,
+        }),
+        "-disable-line" => directives.push(Directive::DisableLine {
+            line,
+            rules: rules(),
+        }),
+        "-disable" => directives.push(Directive::DisableBlock {
+            line,
+            rules: rules(),
+        }),
+        "-enable" => directives.push(Directive::EnableBlock {
+            line,
+            rules: rules(),
+        }),
+        // `/* eslint svelte/some-rule: "off" */` configures the whole file.
+        "" => {
+            let rules = parse_rules_turned_off(rest);
+            if !rules.is_empty() {
+                directives.push(Directive::DisableBlock { line: 0, rules });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Names of the rules set to `off` or `0` in an inline configuration comment.
+fn parse_rules_turned_off(config: &str) -> Vec<String> {
+    let unquote = |text: &str| text.trim().trim_matches(['"', '\'']).to_string();
+    without_description(config)
+        .split(',')
+        .filter_map(|entry| entry.rsplit_once(':'))
+        .filter(|(_, severity)| matches!(unquote(severity).as_str(), "off" | "0"))
+        .map(|(rule, _)| unquote(rule))
+        .collect()
+}
+
+/// Drop the ` -- why this is disabled` part of a directive.
+fn without_description(directive: &str) -> &str {
+    directive
+        .split_once("--")
+        .map_or(directive, |(directive, _)| directive)
 }
 
 /// Extract content from `<!-- ... -->`.
@@ -1088,14 +1114,11 @@ fn extract_js_block_comment(s: &str) -> Option<&str> {
 }
 
 /// Parse comma-separated rule names. Empty list means "all rules".
-fn parse_rule_list(s: &str) -> Vec<String> {
-    if s.is_empty() {
-        return Vec::new();
-    } // empty = all rules
-    s.split(|c: char| c == ',' || c == ' ')
-        .map(|r| r.trim())
-        .filter(|r| !r.is_empty() && !r.starts_with("--"))
-        .map(|r| r.to_string())
+fn parse_rule_list(rules: &str) -> Vec<String> {
+    without_description(rules)
+        .split([',', ' ', '\t'])
+        .filter(|rule| !rule.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -1140,7 +1163,7 @@ fn rule_matches(rule_name: &str, directive_rules: &[String]) -> bool {
     } // empty = all rules
     directive_rules.iter().any(|r| {
         r == rule_name
-            || rule_name.ends_with(r.as_str()) // "no-console" matches "svelte/no-console"
+            || rule_name.rsplit('/').next() == Some(r.as_str()) // "no-console" matches "svelte/no-console"
             || r.replace('_', "-") == rule_name.replace('_', "-") // normalize
     })
 }

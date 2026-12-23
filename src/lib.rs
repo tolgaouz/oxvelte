@@ -52,6 +52,20 @@ mod linter_fixture_tests {
         RuleConfig::default()
     }
 
+    /// Runes mode forced by a fixture's parser options.
+    fn load_runes(input: &std::path::Path) -> Option<bool> {
+        let name = input.file_name()?.to_str()?;
+        let base = name.split_once("-input.").map_or(name, |(base, _)| base);
+        let dir = input.parent()?;
+        let text = std::fs::read_to_string(dir.join(format!("{base}-config.json")))
+            .or_else(|_| std::fs::read_to_string(dir.join("_config.json")))
+            .ok()?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()?
+            .pointer("/languageOptions/parserOptions/svelteFeatures/runes")?
+            .as_bool()
+    }
+
     /// Collect fixture files — walks into subdirectories but skips ts/typescript dirs.
     fn collect_fixture_files(dir: &str) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
@@ -137,9 +151,9 @@ mod linter_fixture_tests {
 
     fn run_linter_valid(rule_name: &str) {
         let valid_dir = format!("fixtures/linter/{}/valid", rule_name);
-        let lint = Linter::all();
         let files = collect_fixture_files(&valid_dir);
         for path in files {
+            let lint = Linter::all().with_runes(load_runes(&path));
             let fname = path.file_name().unwrap().to_string_lossy().to_string();
             let source = std::fs::read_to_string(&path).unwrap();
             let parent_dir = path.parent().unwrap().to_string_lossy().to_string();
@@ -162,9 +176,13 @@ mod linter_fixture_tests {
 
     fn run_linter_invalid(rule_name: &str) {
         let invalid_dir = format!("fixtures/linter/{}/invalid", rule_name);
-        let lint = Linter::all();
         let files = collect_fixture_files(&invalid_dir);
         for path in files {
+            // Only invalid in Svelte 3 and 4. `tests/cli.rs` covers it in such a project.
+            if path.ends_with("require-store-reactive-access/invalid/ts/ts-callable-store02-input.svelte") {
+                continue;
+            }
+            let lint = Linter::all().with_runes(load_runes(&path));
             let fname = path.file_name().unwrap().to_string_lossy().to_string();
             let source = std::fs::read_to_string(&path).unwrap();
             let parent_dir = path.parent().unwrap().to_string_lossy().to_string();
@@ -185,7 +203,7 @@ mod linter_fixture_tests {
     }
 
     fn run_linter_invalid_fixture(rule_name: &str, path: &str) {
-        let lint = Linter::all();
+        let lint = Linter::all().with_runes(load_runes(std::path::Path::new(path)));
         let source = std::fs::read_to_string(path).unwrap();
         let parent_dir = std::path::Path::new(path)
             .parent()
@@ -1107,6 +1125,7 @@ mod parser_fixture_tests {
     );
     legacy_fixture_test!(legacy_style_inside_head, "style-inside-head");
     legacy_fixture_test!(legacy_generic_snippets, "generic-snippets");
+    legacy_fixture_test!(legacy_declaration_tag, "declaration-tag");
     legacy_fixture_test!(legacy_loose_invalid_block, "loose-invalid-block");
     legacy_fixture_test!(legacy_loose_invalid_expression, "loose-invalid-expression");
     legacy_fixture_test!(legacy_loose_unclosed_block, "loose-unclosed-block");
@@ -1221,6 +1240,7 @@ mod modern_fixture_tests {
     );
     modern_fixture_test!(modern_snippets, "snippets");
     modern_fixture_test!(modern_generic_snippets, "generic-snippets");
+    modern_fixture_test!(modern_declaration_tag, "declaration-tag");
     modern_fixture_test!(modern_comment_before_script, "comment-before-script");
     modern_fixture_test!(modern_comment_in_tag, "comment-in-tag");
     modern_fixture_test!(

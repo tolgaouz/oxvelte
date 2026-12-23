@@ -12,7 +12,7 @@ impl Rule for ExperimentalRequireStrictEvents {
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
         // Vendor's `meta.conditions` restricts this rule to Svelte 3/4.
-        if ctx.is_runes {
+        if ctx.is_runes || ctx.svelte_version.includes_major(5) {
             return;
         }
         let is_ts = |s: &crate::ast::Script| {

@@ -1,29 +1,19 @@
 //! `svelte/no-useless-mustaches` — disallow unnecessary mustache interpolations.
 //! ⭐ Recommended, 🔧 Fixable
-//!
-//! Vendor reference: `vendor/eslint-plugin-svelte/.../src/rules/no-useless-mustaches.ts`.
-//! Its implementation is a ~10-line type guard over a pre-parsed
-//! `ESTree.Expression` (matching `Literal` with string value, or
-//! `TemplateLiteral` with zero interpolations), plus comment/escape gates
-//! driven by the `ignoreIncludesComment` and `ignoreStringEscape` options.
-//!
-//! Our `MustacheTag` now carries `expression_ast: Option<&Expression<'a>>`
-//! pre-parsed by the template parser into the shared allocator. This rule
-//! reads that AST directly for mustache-tag checks — no on-demand re-parse.
-//! Attribute-value expressions (`value={…}`, `style:key={…}`) still go
-//! through `parse_template_expression` for now; extending the AST to carry
-//! typed expressions on `AttributeValue::Expression` is a follow-on cycle.
-//!
-//! For `ignoreIncludesComment`, we still call `parse_template_expression`
-//! once per mustache to get `ParserReturn.program.comments` — oxc's
-//! `parse_expression` alone doesn't surface comment trivia.
 
-use crate::ast::{Attribute, AttributeValue, AttributeValuePart, DirectiveKind, TemplateNode};
+use super::attribute_parts::{
+    is_shorthand_attribute, merge_edits, value_parts, TemplateExpression, ValuePart,
+};
+use crate::ast::{
+    Attribute, AttributeQuote, DirectiveKind, Element, ElementKind, SvelteSpecial, TemplateNode,
+};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
-use crate::parser::expression::{parse_template_expression, unwrap_template_expression};
+use crate::parser::expression::parse_template_expression;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::Expression;
-use oxc::span::Span;
+use oxc::span::{GetSpan, Span};
+
+const MESSAGE: &str = "Unexpected mustache interpolation with a string literal value.";
 
 pub struct NoUselessMustaches;
 
@@ -40,213 +30,183 @@ impl Rule for NoUselessMustaches {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
-        let get_bool = |key| {
-            opts.and_then(|v| v.get(key))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+    fn run(&self, ctx: &mut LintContext) {
+        let options = ctx.config.options.as_ref().and_then(|v| v.get(0));
+        let flag = |key| options.and_then(|v| v.get(key)?.as_bool()).unwrap_or(false);
+        let options = Options {
+            ignore_comments: flag("ignoreIncludesComment"),
+            ignore_escapes: flag("ignoreStringEscape"),
         };
-        let ignore_comment = get_bool("ignoreIncludesComment");
-        let ignore_escape = get_bool("ignoreStringEscape");
 
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
-            if let TemplateNode::MustacheTag(tag) = node {
-                check_mustache_tag(tag, ctx, ignore_comment, ignore_escape);
+        walk_template_nodes(&ctx.ast.html, &mut |node| match node {
+            TemplateNode::MustacheTag(tag) => {
+                let Some(ast) = tag.expression_ast else {
+                    return;
+                };
+                let expression = TemplateExpression::new(ctx.source, tag.expression_span, ast);
+                if let Some(literal) = useless_literal(ctx.source, tag.span, &expression, &options)
+                {
+                    let fix = literal.fixable_text().map(|text| Fix {
+                        span: tag.span,
+                        replacement: text.replace('<', "&lt;").replace('>', "&gt;"),
+                    });
+                    report(ctx, tag.span, fix);
+                }
             }
-            if let TemplateNode::Element(el) = node {
-                for attr in &el.attributes {
-                    match attr {
-                        Attribute::NormalAttribute {
-                            value, span, name, ..
-                        } => {
-                            // `this={…}` on a `<svelte:component>` / `<svelte:element>` /
-                            // similar carries semantic meaning — don't suggest collapsing.
-                            if name == "this" && el.kind().is_svelte_special() {
-                                continue;
-                            }
-                            check_attribute_value(value, *span, ctx, ignore_comment, ignore_escape);
-                        }
-                        Attribute::Directive {
-                            kind: DirectiveKind::StyleDirective,
-                            value,
-                            span,
-                            ..
-                        } => {
-                            check_attribute_value(value, *span, ctx, ignore_comment, ignore_escape);
-                        }
-                        _ => {}
+            TemplateNode::Element(el) => {
+                for idx in 0..el.attributes.len() {
+                    if has_text_value(el, idx) {
+                        check_attribute(ctx, el, idx, &options);
                     }
                 }
             }
+            _ => {}
         });
     }
 }
 
-fn check_mustache_tag<'a>(
-    tag: &crate::ast::MustacheTag<'a>,
-    ctx: &mut LintContext<'_>,
-    ignore_comment: bool,
-    ignore_escape: bool,
-) {
-    // Typed AST path: read the pre-parsed Expression from the template AST.
-    let Some(expr) = tag.expression_ast else {
-        // Parser couldn't parse this expression — nothing to simplify.
-        return;
-    };
-    let raw = match trivial_string_raw(expr) {
-        Some(r) => r,
-        None => return,
-    };
-    // `{'{foo'}` / `` {`foo\nbar`} `` cases (vendor lines 83, 87).
-    if raw.contains('{') {
-        return;
-    }
-    if is_template_literal(expr) && raw.contains('\n') {
-        return;
-    }
-
-    // Comment detection needs a second parse (through the void(...) wrapper)
-    // because `parse_expression` alone doesn't surface comments.
-    if ignore_comment {
-        let alloc = Allocator::default();
-        let result = parse_template_expression(&tag.expression, &alloc);
-        if !result.program.comments.is_empty() {
-            return;
-        }
-    }
-
-    if ignore_escape && has_useful_escape(raw) {
-        return;
-    }
-
-    ctx.diagnostic_with_fix(
-        "Unexpected mustache interpolation with a string literal value.",
-        tag.span,
-        Fix {
-            span: tag.span,
-            replacement: raw.to_string(),
-        },
-    );
+struct Options {
+    ignore_comments: bool,
+    ignore_escapes: bool,
 }
 
-fn check_attribute_value(
-    value: &AttributeValue,
-    span: Span,
-    ctx: &mut LintContext<'_>,
-    ignore_comment: bool,
-    ignore_escape: bool,
-) {
-    match value {
-        AttributeValue::Expression(expr) => {
-            check_attribute_expression(expr, span, ctx, ignore_comment, ignore_escape)
+/// Whether the attribute's value could be plain text instead of a mustache.
+fn has_text_value(el: &Element<'_>, idx: usize) -> bool {
+    match &el.attributes[idx] {
+        Attribute::NormalAttribute { name, .. } => {
+            let is_dynamic_tag = name == "this"
+                && matches!(
+                    el.kind(),
+                    ElementKind::SvelteSpecial(SvelteSpecial::Component | SvelteSpecial::Element)
+                );
+            name != "@attach" && !is_dynamic_tag && !is_shorthand_attribute(el, idx)
         }
-        AttributeValue::Concat(parts) => {
-            for part in parts {
-                if let AttributeValuePart::Expression(expr) = part {
-                    check_attribute_expression(expr, span, ctx, ignore_comment, ignore_escape);
-                }
+        Attribute::Directive { kind, .. } => matches!(kind, DirectiveKind::StyleDirective),
+        Attribute::Spread { .. } => false,
+    }
+}
+
+fn check_attribute(ctx: &mut LintContext, el: &Element<'_>, idx: usize, options: &Options) {
+    let parts = value_parts(ctx.source, el, idx);
+    let quote = el.attribute_meta[idx].quote;
+    for part in &parts {
+        let ValuePart::Mustache {
+            span,
+            expression: Some(expression),
+        } = part
+        else {
+            continue;
+        };
+        let Some(literal) = useless_literal(ctx.source, *span, expression, options) else {
+            continue;
+        };
+        let fix = literal.fixable_text().map(|text| {
+            let text = match quote {
+                Some(AttributeQuote::Single) => text.replace('\'', "&apos;"),
+                _ => text.replace('"', "&quot;"),
+            };
+            let mut edits = vec![(*span, text)];
+            if let (None, [first, .., last] | [first @ last]) = (quote, parts.as_slice()) {
+                edits.insert(0, (Span::empty(first.span().start), "\"".to_string()));
+                edits.push((Span::empty(last.span().end), "\"".to_string()));
             }
-        }
-        _ => {}
+            merge_edits(ctx.source, edits)
+        });
+        report(ctx, *span, fix);
     }
 }
 
-/// Attribute-value path: re-parses the expression text through the shared
-/// wrapper helper. Will migrate to the typed AST once
-/// `AttributeValue::Expression` carries a pre-parsed `Expression<'a>`.
-fn check_attribute_expression(
-    expr_text: &str,
-    diag_span: Span,
-    ctx: &mut LintContext<'_>,
-    ignore_comment: bool,
-    ignore_escape: bool,
-) {
+fn report(ctx: &mut LintContext, span: Span, fix: Option<Fix>) {
+    match fix {
+        Some(fix) => ctx.diagnostic_with_fix(MESSAGE, span, fix),
+        None => ctx.diagnostic(MESSAGE, span),
+    }
+}
+
+/// A string literal that is the only content of a mustache.
+struct UselessLiteral<'s> {
+    /// Source between the quotes.
+    raw: &'s str,
+    has_comment: bool,
+}
+
+impl UselessLiteral<'_> {
+    /// The text to use instead of the mustache, or `None` if replacing it isn't safe.
+    fn fixable_text(&self) -> Option<String> {
+        // Whitespace at the edges could be removed by a formatter.
+        if self.has_comment
+            || has_special_escape(self.raw, "nrvtbfux0123456789")
+            || self.raw.contains(['\n', '\r'])
+            || self.raw.starts_with(char::is_whitespace)
+            || self.raw.ends_with(char::is_whitespace)
+        {
+            return None;
+        }
+        let mut text = String::with_capacity(self.raw.len());
+        let mut chars = self.raw.chars();
+        while let Some(ch) = chars.next() {
+            text.extend(if ch == '\\' { chars.next() } else { Some(ch) });
+        }
+        Some(escape_entities(&text))
+    }
+}
+
+fn useless_literal<'s>(
+    source: &'s str,
+    mustache: Span,
+    expression: &TemplateExpression<'_>,
+    options: &Options,
+) -> Option<UselessLiteral<'s>> {
+    let is_template = match expression.ast {
+        Expression::StringLiteral(_) => false,
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => true,
+        _ => return None,
+    };
+    let quoted = expression.file_span(expression.ast.span());
+    let raw = Span::new(quoted.start + 1, quoted.end - 1).source_text(source);
+    if raw.contains('{') || (is_template && raw.contains(['\n', '\r'])) {
+        return None;
+    }
+    if options.ignore_escapes && has_special_escape(raw, "nrvtbfux") {
+        return None;
+    }
+    let has_comment = has_comment(source, mustache, quoted);
+    if options.ignore_comments && has_comment {
+        return None;
+    }
+    Some(UselessLiteral { raw, has_comment })
+}
+
+fn has_comment(source: &str, mustache: Span, literal: Span) -> bool {
+    let inner = Span::new(mustache.start + 1, mustache.end - 1);
+    // Parsing again is only needed when something surrounds the literal.
+    if inner.source_text(source).trim() == literal.source_text(source) {
+        return false;
+    }
     let alloc = Allocator::default();
-    let result = parse_template_expression(expr_text, &alloc);
-    if !result.errors.is_empty() {
-        return;
-    }
-    let Some(expr) = unwrap_template_expression(&result) else {
-        return;
-    };
-
-    if ignore_comment && !result.program.comments.is_empty() {
-        return;
-    }
-
-    let Some(raw) = trivial_string_raw(expr) else {
-        return;
-    };
-    if raw.contains('{') {
-        return;
-    }
-    if is_template_literal(expr) && raw.contains('\n') {
-        return;
-    }
-    if ignore_escape && has_useful_escape(raw) {
-        return;
-    }
-
-    ctx.diagnostic_with_fix(
-        "Unexpected mustache interpolation with a string literal value.",
-        diag_span,
-        Fix {
-            span: diag_span,
-            replacement: raw.to_string(),
-        },
-    );
+    let parsed = parse_template_expression(inner.source_text(source), &alloc);
+    !parsed.program.comments.is_empty()
 }
 
-/// Match vendor's type guard: return the between-quotes raw string when
-/// the expression is either a string `Literal` or a `TemplateLiteral` with
-/// zero interpolations. Other expression shapes carry meaning — don't flag.
-fn trivial_string_raw<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::StringLiteral(lit) => {
-            let raw_with_quotes = lit.raw.as_ref().map(|a| a.as_str()).unwrap_or("");
-            if raw_with_quotes.len() < 2 {
-                return None;
-            }
-            Some(&raw_with_quotes[1..raw_with_quotes.len() - 1])
-        }
-        Expression::TemplateLiteral(tl) => {
-            if !tl.expressions.is_empty() {
-                return None;
-            }
-            let quasi = tl.quasis.first()?;
-            Some(quasi.value.raw.as_str())
-        }
-        _ => None,
-    }
-}
-
-fn is_template_literal(expr: &Expression<'_>) -> bool {
-    matches!(expr, Expression::TemplateLiteral(_))
-}
-
-/// Vendor `no-useless-mustaches.ts:91–114`: an escape is "useful" iff it
-/// maps to a different cooked character — one of `\n \r \v \t \b \f \u \x`.
-fn has_useful_escape(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if matches!(
-                bytes[i + 1],
-                b'n' | b'r' | b'v' | b't' | b'b' | b'f' | b'u' | b'x'
-            ) {
-                return true;
-            }
-            i += 2;
-        } else {
-            i += 1;
+/// Whether `raw` has a backslash followed by one of `escapes`.
+fn has_special_escape(raw: &str, escapes: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.next().is_none_or(|escaped| escapes.contains(escaped)) {
+            return true;
         }
     }
     false
+}
+
+/// Escape every `&` that markup would read as the start of an entity.
+fn escape_entities(text: &str) -> String {
+    let mut pieces = text.split('&');
+    let mut out = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        let is_entity = piece.starts_with(|ch: char| ch == '#' || ch.is_ascii_alphanumeric());
+        out.push_str(if is_entity { "&amp;" } else { "&" });
+        out.push_str(piece);
+    }
+    out
 }

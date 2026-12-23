@@ -1,107 +1,22 @@
-//! `svelte/consistent-selector-style` — enforce consistent style selector usage
-//! (e.g. prefer class selectors over element selectors).
+//! `svelte/consistent-selector-style` — enforce a consistent style for CSS selectors.
 //!
-//! Uses `crate::parser::selector::for_each_rule_prelude` (a cssparser
-//! `StyleSheetParser` driver) to iterate every rule's prelude — including
-//! those nested in `@media`, `@supports`, and Svelte's `:global { … }`
-//! wrapper. Each prelude is parsed into a typed `SelectorList`, and
-//! `Component::Class` / `Component::ID` / `Component::LocalName` are
-//! dispatched to per-kind preference checks. No brace tracking, no string
-//! scanning for selector fragments.
+//! Every class, ID and type selector is checked against the preferred styles in
+//! order. A preferred style is suggested when it would select the same elements.
 
-use crate::ast::{Attribute, AttributeValue, TemplateNode};
-use crate::linter::{walk_template_nodes, LintContext, Rule};
-use crate::parser::selector::{for_each_rule_prelude, parse_selector_list, walk_components};
+use super::css_selector::{simple_selectors, SelectorKind};
+use super::postcss::{self, Node, NodeKind, Syntax};
+use super::valid_style_parse::style_syntax;
+use crate::ast::{
+    Attribute, AttributeValue, AttributeValuePart, DirectiveKind, Element, Fragment, TemplateNode,
+};
+use crate::linter::{LintContext, Rule};
+use oxc::ast::ast::{BindingPattern, Expression, TemplateLiteral};
+use oxc::ast::AstKind;
+use oxc::semantic::Semantic;
 use oxc::span::Span;
-use selectors::parser::Component;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub struct ConsistentSelectorStyle;
-
-fn collect_template_info(
-    html: &crate::ast::Fragment,
-) -> (
-    HashMap<String, (usize, HashSet<String>)>,
-    HashMap<String, String>,
-    HashMap<String, usize>,
-) {
-    let mut class_usage: HashMap<String, (usize, HashSet<String>)> = HashMap::new();
-    let mut id_usage: HashMap<String, String> = HashMap::new();
-    let mut element_usage: HashMap<String, usize> = HashMap::new();
-    walk_template_nodes(html, &mut |node| {
-        if let TemplateNode::Element(el) = node {
-            *element_usage.entry(el.name.clone()).or_insert(0) += 1;
-            let is_component = el.kind().is_component();
-            for attr in &el.attributes {
-                if let Attribute::NormalAttribute { name, value, .. } = attr {
-                    if name == "class" && !is_component {
-                        if let AttributeValue::Static(val) = value {
-                            for cls in val.split_whitespace() {
-                                let entry = class_usage
-                                    .entry(cls.to_string())
-                                    .or_insert((0, HashSet::new()));
-                                entry.0 += 1;
-                                entry.1.insert(el.name.clone());
-                            }
-                        }
-                    } else if name == "id" {
-                        if let AttributeValue::Static(val) = value {
-                            id_usage.insert(val.clone(), el.name.clone());
-                        }
-                    }
-                }
-            }
-        }
-    });
-    (class_usage, id_usage, element_usage)
-}
-
-fn class_is_in_iteration_or_component(html: &[TemplateNode], class_name: &str) -> bool {
-    fn check(nodes: &[TemplateNode], cn: &str, iter: bool) -> bool {
-        nodes.iter().any(|node| match node {
-            TemplateNode::Element(el) => {
-                let has = el.attributes.iter().any(|a| {
-                    matches!(a,
-                    Attribute::NormalAttribute { name, value: AttributeValue::Static(val), .. }
-                    if name == "class" && val.split_whitespace().any(|c| c == cn))
-                });
-                (has && iter) || check(&el.children, cn, iter || el.kind().is_component())
-            }
-            TemplateNode::EachBlock(each) => {
-                check(&each.body.nodes, cn, true)
-                    || each
-                        .fallback
-                        .as_ref()
-                        .is_some_and(|f| check(&f.nodes, cn, true))
-            }
-            TemplateNode::IfBlock(ib) => {
-                check(&ib.consequent.nodes, cn, iter)
-                    || ib
-                        .alternate
-                        .as_ref()
-                        .is_some_and(|alt| check(&[*alt.clone()], cn, iter))
-            }
-            TemplateNode::AwaitBlock(ab) => [&ab.pending, &ab.then, &ab.catch]
-                .iter()
-                .any(|f| f.as_ref().is_some_and(|f| check(&f.nodes, cn, iter))),
-            TemplateNode::KeyBlock(kb) => check(&kb.body.nodes, cn, iter),
-            TemplateNode::SnippetBlock(sb) => check(&sb.body.nodes, cn, true),
-            _ => false,
-        })
-    }
-    check(html, class_name, false)
-}
-
-fn class_has_directive(html: &crate::ast::Fragment, class_name: &str) -> bool {
-    let mut found = false;
-    walk_template_nodes(html, &mut |node| {
-        if let TemplateNode::Element(el) = node {
-            found |= el.attributes.iter().any(|a| matches!(a,
-            Attribute::Directive { kind: crate::ast::DirectiveKind::Class, name, .. } if name == class_name));
-        }
-    });
-    found
-}
 
 impl Rule for ConsistentSelectorStyle {
     fn name(&self) -> &'static str {
@@ -109,254 +24,426 @@ impl Rule for ConsistentSelectorStyle {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let style = match &ctx.ast.css {
-            Some(s) => s,
-            None => return,
+        let Some(style) = &ctx.ast.css else { return };
+        let Some(syntax) = style_syntax(style) else {
+            return;
+        };
+        let Ok(nodes) = postcss::parse(&style.content, syntax) else {
+            return;
         };
 
-        let opts = ctx
+        let options = ctx
             .config
             .options
             .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
-
-        let allowed_styles: Vec<String> = opts
-            .and_then(|o| o.get("style"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let check_global = opts
-            .and_then(|o| o.get("checkGlobal"))
-            .and_then(|v| v.as_bool())
+            .and_then(|options| options.get(0));
+        let check_global = options
+            .and_then(|options| options.get("checkGlobal"))
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let preferences = options
+            .and_then(|options| options.get("style"))
+            .and_then(serde_json::Value::as_array)
+            .map_or(
+                vec![SelectorKind::Type, SelectorKind::Id, SelectorKind::Class],
+                |styles| styles.iter().filter_map(parse_kind).collect(),
+            );
 
-        // Early exit: if there's nothing to check and no explicit style
-        // preferences, this rule is a no-op.
-        if allowed_styles.is_empty() && !check_global {
-            return;
+        let mut template = Template::default();
+        let scripts = [ctx.instance_semantic, ctx.module_semantic];
+        template.add_fragment(&ctx.ast.html, false, &scripts);
+
+        let mut checker = Checker {
+            css: &style.content,
+            syntax,
+            check_global,
+            preferences,
+            template,
+            reports: Vec::new(),
+        };
+        checker.check_nodes(&nodes);
+        for (message, span) in checker.reports {
+            ctx.diagnostic(message, span.move_right(style.content_span.start));
         }
+    }
+}
 
-        let id_pos =
-            allowed_styles
-                .iter()
-                .position(|s| s == "id")
-                .or(if allowed_styles.is_empty() {
-                    Some(1)
-                } else {
-                    None
-                });
-        let class_pos =
-            allowed_styles
-                .iter()
-                .position(|s| s == "class")
-                .or(if allowed_styles.is_empty() {
-                    Some(2)
-                } else {
-                    None
-                });
-        let type_pos =
-            allowed_styles
-                .iter()
-                .position(|s| s == "type")
-                .or(if allowed_styles.is_empty() {
-                    Some(0)
-                } else {
-                    None
-                });
+fn parse_kind(value: &serde_json::Value) -> Option<SelectorKind> {
+    match value.as_str()? {
+        "class" => Some(SelectorKind::Class),
+        "id" => Some(SelectorKind::Id),
+        "type" => Some(SelectorKind::Type),
+        _ => None,
+    }
+}
 
-        let flag_class = !allowed_styles.is_empty() || check_global;
+fn describe(kind: SelectorKind) -> &'static str {
+    match kind {
+        SelectorKind::Class => "class",
+        SelectorKind::Id => "ID",
+        SelectorKind::Type => "element type",
+    }
+}
 
-        let (class_usage, id_usage, element_usage) = collect_template_info(&ctx.ast.html);
-        let html = &ctx.ast.html;
+struct Checker<'s> {
+    css: &'s str,
+    syntax: Syntax,
+    check_global: bool,
+    preferences: Vec<SelectorKind>,
+    template: Template,
+    reports: Vec<(String, Span)>,
+}
 
-        // Preference-check closures — unchanged from the byte-scanner era.
-        let check_class_selector = |class_name: &str| -> Option<String> {
-            if !flag_class {
-                return None;
+impl Checker<'_> {
+    fn check_nodes(&mut self, nodes: &[Node<'_>]) {
+        for node in nodes {
+            match &node.kind {
+                NodeKind::Rule { selector, nodes } => {
+                    self.check_selector(*selector);
+                    if self.check_global || selector.source_text(self.css) != ":global" {
+                        self.check_nodes(nodes);
+                    }
+                }
+                NodeKind::AtRule(nodes) => self.check_nodes(nodes),
+                NodeKind::NestedDeclaration | NodeKind::Declaration(_) | NodeKind::Comment => {}
             }
-            let (count, ref element_types) = class_usage
-                .get(class_name)
-                .map(|(c, t)| (*c, t.clone()))
-                .unwrap_or((0, HashSet::new()));
-            if count == 0 {
-                return None;
+        }
+    }
+
+    fn check_selector(&mut self, span: Span) {
+        let text = span.source_text(self.css);
+        for selector in simple_selectors(text, self.syntax, self.check_global) {
+            if let Some(better) = self.better_kind(selector.kind, &selector.name) {
+                self.reports.push((
+                    format!(
+                        "Selector should select by {} instead of {}",
+                        describe(better),
+                        describe(selector.kind)
+                    ),
+                    selector.span.move_right(span.start),
+                ));
             }
-            let can_be_id = count <= 1
-                && !class_is_in_iteration_or_component(&html.nodes, class_name)
-                && !class_has_directive(html, class_name);
-            let can_be_type = if element_types.len() == 1 {
-                let the_type = element_types.iter().next().unwrap();
-                let total_of_type = element_usage.get(the_type).copied().unwrap_or(0);
-                total_of_type == count
-            } else {
-                false
+        }
+    }
+
+    /// The most preferred kind that could replace a selector, if it isn't its own kind.
+    fn better_kind(&self, kind: SelectorKind, name: &str) -> Option<SelectorKind> {
+        let template = &self.template;
+        let selection = match kind {
+            SelectorKind::Class if template.toggled_classes.contains(name) => return None,
+            SelectorKind::Class => template.classes.select(name)?,
+            SelectorKind::Id => template.ids.select(name)?,
+            SelectorKind::Type => {
+                let elements = template.types.get(name).into_iter().flatten();
+                elements.map(|&element| (element, true)).collect()
+            }
+        };
+        self.preferences
+            .iter()
+            .copied()
+            .find(|&preferred| {
+                preferred == kind
+                    || match preferred {
+                        SelectorKind::Class => true,
+                        SelectorKind::Id => template.can_use_id(&selection),
+                        SelectorKind::Type => template.can_use_type(&selection),
+                    }
+            })
+            .filter(|&preferred| preferred != kind)
+    }
+}
+
+/// Index into `Template::elements`.
+type ElementId = usize;
+
+struct HtmlElement {
+    name: String,
+    /// Inside an each block, a snippet or a component.
+    may_repeat: bool,
+}
+
+/// The HTML elements of a component, by what selects them.
+#[derive(Default)]
+struct Template {
+    elements: Vec<HtmlElement>,
+    classes: Selections,
+    ids: Selections,
+    types: FxHashMap<String, Vec<ElementId>>,
+    /// Classes with a `class:name` directive.
+    toggled_classes: FxHashSet<String>,
+}
+
+/// The elements that have some attribute value.
+#[derive(Default)]
+struct Selections {
+    exact: FxHashMap<String, Vec<ElementId>>,
+    /// Elements whose value has a known start or end.
+    affixes: Vec<(Affixes, ElementId)>,
+    /// Some element can have any value.
+    is_unknown: bool,
+}
+
+type Affixes = (Option<String>, Option<String>);
+
+impl Selections {
+    /// Elements that can have the value `name`, and whether they always do.
+    /// `None` when any element could have it.
+    fn select(&self, name: &str) -> Option<Vec<(ElementId, bool)>> {
+        if self.is_unknown {
+            return None;
+        }
+        let exact = self.exact.get(name).into_iter().flatten();
+        let affixes = self.affixes.iter().filter(|((prefix, suffix), _)| {
+            prefix
+                .as_ref()
+                .is_none_or(|prefix| name.starts_with(prefix.as_str()))
+                && suffix
+                    .as_ref()
+                    .is_none_or(|suffix| name.ends_with(suffix.as_str()))
+        });
+        Some(
+            exact
+                .map(|&element| (element, true))
+                .chain(affixes.map(|&(_, element)| (element, false)))
+                .collect(),
+        )
+    }
+
+    fn add_exact(&mut self, value: &str, element: ElementId) {
+        self.exact
+            .entry(value.to_string())
+            .or_default()
+            .push(element);
+    }
+
+    fn add_expression(
+        &mut self,
+        expression: Option<&Expression<'_>>,
+        element: ElementId,
+        scripts: &Scripts<'_, '_>,
+    ) {
+        let affix = |side| expression.and_then(|expression| affix(expression, side, scripts, 0));
+        match (affix(Side::Start), affix(Side::End)) {
+            (None, None) => self.is_unknown = true,
+            affixes => self.affixes.push((affixes, element)),
+        }
+    }
+}
+
+impl Template {
+    fn can_use_id(&self, selection: &[(ElementId, bool)]) -> bool {
+        match selection {
+            [] => true,
+            [(element, _)] => !self.elements[*element].may_repeat,
+            _ => false,
+        }
+    }
+
+    fn can_use_type(&self, selection: &[(ElementId, bool)]) -> bool {
+        let Some(&(first, _)) = selection.first() else {
+            return true;
+        };
+        let name = &self.elements[first].name;
+        let same_type = &self.types[name];
+        selection.iter().all(|&(element, is_exact)| {
+            let element = &self.elements[element];
+            element.name == *name && (is_exact || !element.may_repeat)
+        }) && same_type.len() == selection.len()
+            && same_type
+                .iter()
+                .all(|element| selection.iter().any(|(selected, _)| selected == element))
+    }
+
+    fn add_fragment(
+        &mut self,
+        fragment: &Fragment<'_>,
+        may_repeat: bool,
+        scripts: &Scripts<'_, '_>,
+    ) {
+        self.add_nodes(&fragment.nodes, may_repeat, scripts);
+    }
+
+    fn add_nodes(
+        &mut self,
+        nodes: &[TemplateNode<'_>],
+        may_repeat: bool,
+        scripts: &Scripts<'_, '_>,
+    ) {
+        for node in nodes {
+            match node {
+                TemplateNode::Element(element) => {
+                    if element.kind().is_html() {
+                        self.add_element(element, may_repeat, scripts);
+                    }
+                    let may_repeat = may_repeat || element.kind().is_component();
+                    self.add_nodes(&element.children, may_repeat, scripts);
+                }
+                TemplateNode::IfBlock(block) => {
+                    self.add_fragment(&block.consequent, may_repeat, scripts);
+                    if let Some(alternate) = &block.alternate {
+                        self.add_nodes(std::slice::from_ref(alternate), may_repeat, scripts);
+                    }
+                }
+                TemplateNode::EachBlock(block) => {
+                    for fragment in std::iter::once(&block.body).chain(&block.fallback) {
+                        self.add_fragment(fragment, true, scripts);
+                    }
+                }
+                TemplateNode::AwaitBlock(block) => {
+                    for fragment in [&block.pending, &block.then, &block.catch]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.add_fragment(fragment, may_repeat, scripts);
+                    }
+                }
+                TemplateNode::KeyBlock(block) => {
+                    self.add_fragment(&block.body, may_repeat, scripts);
+                }
+                TemplateNode::SnippetBlock(block) => self.add_fragment(&block.body, true, scripts),
+                _ => {}
+            }
+        }
+    }
+
+    fn add_element(&mut self, element: &Element<'_>, may_repeat: bool, scripts: &Scripts<'_, '_>) {
+        let id = self.elements.len();
+        self.elements.push(HtmlElement {
+            name: element.name.clone(),
+            may_repeat,
+        });
+        self.types.entry(element.name.clone()).or_default().push(id);
+
+        for (index, attribute) in element.attributes.iter().enumerate() {
+            let (name, value) = match attribute {
+                Attribute::Directive {
+                    kind: DirectiveKind::Class,
+                    name,
+                    ..
+                } => {
+                    self.toggled_classes.insert(name.clone());
+                    continue;
+                }
+                Attribute::NormalAttribute { name, value, .. } => (name.as_str(), value),
+                _ => continue,
             };
-
-            if can_be_id && id_pos.zip(class_pos).is_some_and(|(ip, cp)| ip < cp) {
-                return Some("ID".to_string());
-            }
-            if can_be_type && type_pos.zip(class_pos).is_some_and(|(tp, cp)| tp < cp) {
-                return Some("element type".to_string());
-            }
-            None
-        };
-
-        let check_type_selector = |elem_name: &str| -> Option<String> {
-            if element_usage.get(elem_name).copied().unwrap_or(0) <= 1
-                && id_pos.zip(type_pos).is_some_and(|(ip, tp)| ip < tp)
-            {
-                return Some("ID".to_string());
-            }
-            None
-        };
-
-        let check_id_selector = |id_name: &str| -> Option<String> {
-            if let Some(et) = id_usage.get(id_name) {
-                if element_usage.get(et).copied().unwrap_or(0) <= 1
-                    && type_pos.zip(id_pos).is_some_and(|(tp, ip)| tp < ip)
-                {
-                    return Some("element type".to_string());
+            let is_class = name == "class";
+            let selections = match name {
+                "class" => &mut self.classes,
+                "id" => &mut self.ids,
+                _ => continue,
+            };
+            let add_text = |text: &str, selections: &mut Selections| {
+                if is_class {
+                    for class in text.split_whitespace() {
+                        selections.add_exact(class, id);
+                    }
+                } else {
+                    selections.add_exact(text, id);
+                }
+            };
+            match value {
+                AttributeValue::True => {}
+                AttributeValue::Static(text) => add_text(text, selections),
+                AttributeValue::Expression(_) => {
+                    // `{class}` and `{id}` are ignored upstream too.
+                    if element.attribute_meta[index].equals_span.is_some() {
+                        let expression = element.attribute_expression_ast(index);
+                        selections.add_expression(expression, id, scripts);
+                    }
+                }
+                AttributeValue::Concat(parts) => {
+                    for (part_index, part) in parts.iter().enumerate() {
+                        match part {
+                            AttributeValuePart::Static(text) => add_text(text, selections),
+                            AttributeValuePart::Expression(_) => {
+                                let expression =
+                                    element.attribute_part_expression_ast(index, part_index);
+                                selections.add_expression(expression, id, scripts);
+                            }
+                        }
+                    }
                 }
             }
-            None
-        };
-
-        // Walk every rule's prelude via cssparser's StyleSheetParser.
-        // `inside_global` is true for rules nested inside `:global { … }`;
-        // `walk_components(visit_global=check_global)` additionally descends
-        // into `:global(...)` inline pseudo-class bodies.
-        let mut diagnostics: Vec<(String, Span)> = Vec::new();
-        let style_span_start = style.span.start;
-        let css_start_in_source = style_span_start
-            + (ctx.source[style_span_start as usize..style.span.end as usize]
-                .find('>')
-                .map(|p| p + 1)
-                .unwrap_or(0)) as u32;
-
-        for_each_rule_prelude(
-            &style.content,
-            css_start_in_source,
-            |prelude_text, start_in_source, inside_global| {
-                // When inside `:global { … }`, only emit if the user opted in.
-                if inside_global && !check_global {
-                    return;
-                }
-
-                let Some(list) = parse_selector_list(prelude_text) else {
-                    return;
-                };
-                walk_components(&list, check_global, &mut |comp, in_global_body| {
-                    // `in_global_body` marks components that live inside
-                    // `:global(...)` inline pseudo — skip when not opted in.
-                    if in_global_body && !check_global {
-                        return;
-                    }
-                    match comp {
-                        Component::Class(atom) => {
-                            let name = atom.as_str();
-                            if let Some(suggested) = check_class_selector(name) {
-                                let (sp, end) = locate_prefixed(
-                                    prelude_text,
-                                    '.',
-                                    name,
-                                    start_in_source as usize,
-                                );
-                                diagnostics.push((
-                                    format!(
-                                        "Selector should select by {} instead of class",
-                                        suggested
-                                    ),
-                                    Span::new(sp as u32, end as u32),
-                                ));
-                            }
-                        }
-                        Component::ID(atom) => {
-                            let name = atom.as_str();
-                            if let Some(suggested) = check_id_selector(name) {
-                                let (sp, end) = locate_prefixed(
-                                    prelude_text,
-                                    '#',
-                                    name,
-                                    start_in_source as usize,
-                                );
-                                diagnostics.push((
-                                    format!(
-                                        "Selector should select by {} instead of ID",
-                                        suggested
-                                    ),
-                                    Span::new(sp as u32, end as u32),
-                                ));
-                            }
-                        }
-                        Component::LocalName(local) => {
-                            let name = local.name.as_str();
-                            if let Some(suggested) = check_type_selector(name) {
-                                let (sp, end) =
-                                    locate_tag(prelude_text, name, start_in_source as usize);
-                                diagnostics.push((
-                                    format!(
-                                        "Selector should select by {} instead of element type",
-                                        suggested
-                                    ),
-                                    Span::new(sp as u32, end as u32),
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                });
-            },
-        );
-
-        for (msg, span) in diagnostics {
-            ctx.diagnostic(msg, span);
         }
     }
 }
 
-/// Find `.name` / `#name` in `text` and return its absolute (start, end) in
-/// the source. Falls back to the prelude start if the prefix isn't found
-/// (shouldn't happen for a selector the parser accepted).
-fn locate_prefixed(text: &str, prefix: char, name: &str, base_offset: usize) -> (usize, usize) {
-    let needle = format!("{}{}", prefix, name);
-    let rel = text.find(&needle).unwrap_or(0);
-    let start = base_offset + rel;
-    (start, start + needle.len())
+type Scripts<'s, 'a> = [Option<&'s Semantic<'a>>; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Start,
+    End,
 }
 
-/// Find a bare tag name in a selector (not preceded/followed by another
-/// identifier character) and return its absolute (start, end) in source.
-fn locate_tag(text: &str, name: &str, base_offset: usize) -> (usize, usize) {
-    let bytes = text.as_bytes();
-    let name_len = name.len();
-    let mut search = 0;
-    while let Some(rel) = text[search..].find(name) {
-        let abs_rel = search + rel;
-        let before = if abs_rel == 0 {
-            0u8
-        } else {
-            bytes[abs_rel - 1]
-        };
-        let after_idx = abs_rel + name_len;
-        let after = if after_idx < bytes.len() {
-            bytes[after_idx]
-        } else {
-            0u8
-        };
-        let bad_before = before.is_ascii_alphanumeric()
-            || matches!(before, b'_' | b'-' | b'.' | b'#' | b':' | b'[');
-        let bad_after = after.is_ascii_alphanumeric() || matches!(after, b'_' | b'-');
-        if !bad_before && !bad_after {
-            let start = base_offset + abs_rel;
-            return (start, start + name_len);
-        }
-        search = abs_rel + name_len;
+/// Variables that refer to each other deeper than this are treated as unknown.
+const MAX_DEPTH: usize = 32;
+
+/// The literal text `expression` always starts or ends with.
+fn affix(
+    expression: &Expression<'_>,
+    side: Side,
+    scripts: &Scripts<'_, '_>,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
     }
-    (base_offset, base_offset + name_len)
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => Some(literal.value.as_str()?.to_string()),
+        Expression::BinaryExpression(binary) => {
+            let operand = match side {
+                Side::Start => &binary.left,
+                Side::End => &binary.right,
+            };
+            affix(operand, side, scripts, depth + 1)
+        }
+        Expression::TemplateLiteral(template) => template_affix(template, side, scripts, depth),
+        Expression::Identifier(identifier) => {
+            let name = identifier.name.as_str();
+            let init = variable_init(name, scripts).or_else(|| {
+                // `$store` reads the store in `store`.
+                variable_init(name.strip_prefix('$')?, scripts)
+            })?;
+            affix(init, side, scripts, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn template_affix(
+    template: &TemplateLiteral<'_>,
+    side: Side,
+    scripts: &Scripts<'_, '_>,
+    depth: usize,
+) -> Option<String> {
+    let (quasi, expression) = match side {
+        Side::Start => (template.quasis.first()?, template.expressions.first()),
+        Side::End => (template.quasis.last()?, template.expressions.last()),
+    };
+    if !quasi.value.raw.is_empty() {
+        return Some(quasi.value.raw.to_string());
+    }
+    affix(expression?, side, scripts, depth + 1)
+}
+
+/// The initial value of a top-level script variable.
+fn variable_init<'s, 'a>(name: &str, scripts: &Scripts<'s, 'a>) -> Option<&'s Expression<'a>> {
+    scripts.iter().flatten().find_map(|semantic| {
+        let scoping = semantic.scoping();
+        let symbol = scoping.find_binding(scoping.root_scope_id(), name.into())?;
+        let nodes = semantic.nodes();
+        let declaration = scoping.symbol_declaration(symbol);
+        let declarator = std::iter::once(declaration)
+            .chain(nodes.ancestor_ids(declaration))
+            .find_map(|node| match nodes.kind(node) {
+                AstKind::VariableDeclarator(declarator) => Some(declarator),
+                _ => None,
+            })?;
+        match declarator.id {
+            BindingPattern::BindingIdentifier(_) => declarator.init.as_ref(),
+            _ => None,
+        }
+    })
 }

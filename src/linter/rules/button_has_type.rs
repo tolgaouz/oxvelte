@@ -1,5 +1,6 @@
 //! `svelte/button-has-type` — disallow usage of button without an explicit type attribute.
 
+use super::attribute_parts::is_shorthand_attribute;
 use crate::ast::{Attribute, AttributeValue, DirectiveKind, TemplateNode};
 use crate::linter::{walk_template_nodes, LintContext, Rule};
 
@@ -44,19 +45,9 @@ impl Rule for ButtonHasType {
                     return;
                 }
 
-                let has_shorthand_type = el.attributes.iter().any(|attr| {
-                    if let Attribute::NormalAttribute {
-                        name, value, span, ..
-                    } = attr
-                    {
-                        if name == "type" {
-                            if let AttributeValue::Expression(_) = value {
-                                let src = &ctx.source[span.start as usize..span.end as usize];
-                                return src.starts_with('{');
-                            }
-                        }
-                    }
-                    false
+                let has_shorthand_type = el.attributes.iter().enumerate().any(|(idx, attr)| {
+                    matches!(attr, Attribute::NormalAttribute { name, .. } if name == "type")
+                        && is_shorthand_attribute(el, idx)
                 });
                 if has_shorthand_type {
                     return;

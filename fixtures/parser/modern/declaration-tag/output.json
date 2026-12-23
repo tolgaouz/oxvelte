@@ -1,0 +1,519 @@
+{
+	"css": null,
+	"js": [],
+	"start": 0,
+	"end": 101,
+	"type": "Root",
+	"fragment": {
+		"type": "Fragment",
+		"nodes": [
+			{
+				"type": "IfBlock",
+				"elseif": false,
+				"start": 0,
+				"end": 63,
+				"test": {
+					"type": "Identifier",
+					"start": 5,
+					"end": 6,
+					"loc": {
+						"start": {
+							"line": 1,
+							"column": 5
+						},
+						"end": {
+							"line": 1,
+							"column": 6
+						}
+					},
+					"name": "a"
+				},
+				"consequent": {
+					"type": "Fragment",
+					"nodes": [
+						{
+							"type": "DeclarationTag",
+							"start": 7,
+							"end": 37,
+							"declaration": {
+								"type": "VariableDeclaration",
+								"start": 8,
+								"end": 36,
+								"loc": {
+									"start": {
+										"line": 1,
+										"column": 8
+									},
+									"end": {
+										"line": 1,
+										"column": 36
+									}
+								},
+								"declarations": [
+									{
+										"type": "VariableDeclarator",
+										"start": 14,
+										"end": 29,
+										"loc": {
+											"start": {
+												"line": 1,
+												"column": 14
+											},
+											"end": {
+												"line": 1,
+												"column": 29
+											}
+										},
+										"id": {
+											"type": "Identifier",
+											"start": 14,
+											"end": 15,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 14
+												},
+												"end": {
+													"line": 1,
+													"column": 15
+												}
+											},
+											"name": "x"
+										},
+										"init": {
+											"type": "CallExpression",
+											"start": 18,
+											"end": 29,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 18
+												},
+												"end": {
+													"line": 1,
+													"column": 29
+												}
+											},
+											"callee": {
+												"type": "Identifier",
+												"start": 18,
+												"end": 26,
+												"loc": {
+													"start": {
+														"line": 1,
+														"column": 18
+													},
+													"end": {
+														"line": 1,
+														"column": 26
+													}
+												},
+												"name": "$derived"
+											},
+											"arguments": [
+												{
+													"type": "Literal",
+													"start": 27,
+													"end": 28,
+													"loc": {
+														"start": {
+															"line": 1,
+															"column": 27
+														},
+														"end": {
+															"line": 1,
+															"column": 28
+														}
+													},
+													"value": 1,
+													"raw": "1"
+												}
+											],
+											"optional": false
+										}
+									},
+									{
+										"type": "VariableDeclarator",
+										"start": 31,
+										"end": 36,
+										"loc": {
+											"start": {
+												"line": 1,
+												"column": 31
+											},
+											"end": {
+												"line": 1,
+												"column": 36
+											}
+										},
+										"id": {
+											"type": "Identifier",
+											"start": 31,
+											"end": 32,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 31
+												},
+												"end": {
+													"line": 1,
+													"column": 32
+												}
+											},
+											"name": "y"
+										},
+										"init": {
+											"type": "Literal",
+											"start": 35,
+											"end": 36,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 35
+												},
+												"end": {
+													"line": 1,
+													"column": 36
+												}
+											},
+											"value": 2,
+											"raw": "2"
+										}
+									}
+								],
+								"kind": "const"
+							}
+						},
+						{
+							"type": "DeclarationTag",
+							"start": 37,
+							"end": 58,
+							"declaration": {
+								"type": "VariableDeclaration",
+								"start": 39,
+								"end": 56,
+								"loc": {
+									"start": {
+										"line": 1,
+										"column": 39
+									},
+									"end": {
+										"line": 1,
+										"column": 56
+									}
+								},
+								"declarations": [
+									{
+										"type": "VariableDeclarator",
+										"start": 43,
+										"end": 56,
+										"loc": {
+											"start": {
+												"line": 1,
+												"column": 43
+											},
+											"end": {
+												"line": 1,
+												"column": 56
+											}
+										},
+										"id": {
+											"type": "Identifier",
+											"start": 43,
+											"end": 44,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 43
+												},
+												"end": {
+													"line": 1,
+													"column": 44
+												}
+											},
+											"name": "z"
+										},
+										"init": {
+											"type": "CallExpression",
+											"start": 47,
+											"end": 56,
+											"loc": {
+												"start": {
+													"line": 1,
+													"column": 47
+												},
+												"end": {
+													"line": 1,
+													"column": 56
+												}
+											},
+											"callee": {
+												"type": "Identifier",
+												"start": 47,
+												"end": 53,
+												"loc": {
+													"start": {
+														"line": 1,
+														"column": 47
+													},
+													"end": {
+														"line": 1,
+														"column": 53
+													}
+												},
+												"name": "$state"
+											},
+											"arguments": [
+												{
+													"type": "Literal",
+													"start": 54,
+													"end": 55,
+													"loc": {
+														"start": {
+															"line": 1,
+															"column": 54
+														},
+														"end": {
+															"line": 1,
+															"column": 55
+														}
+													},
+													"value": 0,
+													"raw": "0"
+												}
+											],
+											"optional": false
+										}
+									}
+								],
+								"kind": "let"
+							}
+						}
+					]
+				},
+				"alternate": null
+			},
+			{
+				"type": "Text",
+				"start": 63,
+				"end": 64,
+				"raw": "\n",
+				"data": "\n"
+			},
+			{
+				"type": "DeclarationTag",
+				"start": 64,
+				"end": 73,
+				"declaration": {
+					"type": "VariableDeclaration",
+					"start": 65,
+					"end": 72,
+					"loc": {
+						"start": {
+							"line": 2,
+							"column": 1
+						},
+						"end": {
+							"line": 2,
+							"column": 8
+						}
+					},
+					"declarations": [
+						{
+							"type": "VariableDeclarator",
+							"start": 69,
+							"end": 72,
+							"loc": {
+								"start": {
+									"line": 2,
+									"column": 5
+								},
+								"end": {
+									"line": 2,
+									"column": 8
+								}
+							},
+							"id": {
+								"type": "Identifier",
+								"start": 69,
+								"end": 72,
+								"loc": {
+									"start": {
+										"line": 2,
+										"column": 5
+									},
+									"end": {
+										"line": 2,
+										"column": 8
+									}
+								},
+								"name": "foo"
+							},
+							"init": null
+						}
+					],
+					"kind": "let"
+				}
+			},
+			{
+				"type": "Text",
+				"start": 73,
+				"end": 74,
+				"raw": "\n",
+				"data": "\n"
+			},
+			{
+				"type": "DeclarationTag",
+				"start": 74,
+				"end": 91,
+				"declaration": {
+					"type": "VariableDeclaration",
+					"start": 75,
+					"end": 90,
+					"loc": {
+						"start": {
+							"line": 3,
+							"column": 1
+						},
+						"end": {
+							"line": 3,
+							"column": 16
+						}
+					},
+					"declarations": [
+						{
+							"type": "VariableDeclarator",
+							"start": 81,
+							"end": 90,
+							"loc": {
+								"start": {
+									"line": 3,
+									"column": 7
+								},
+								"end": {
+									"line": 3,
+									"column": 16
+								}
+							},
+							"id": {
+								"type": "ObjectPattern",
+								"start": 81,
+								"end": 86,
+								"loc": {
+									"start": {
+										"line": 3,
+										"column": 7
+									},
+									"end": {
+										"line": 3,
+										"column": 12
+									}
+								},
+								"properties": [
+									{
+										"type": "Property",
+										"start": 83,
+										"end": 84,
+										"loc": {
+											"start": {
+												"line": 3,
+												"column": 9
+											},
+											"end": {
+												"line": 3,
+												"column": 10
+											}
+										},
+										"method": false,
+										"shorthand": true,
+										"computed": false,
+										"key": {
+											"type": "Identifier",
+											"start": 83,
+											"end": 84,
+											"loc": {
+												"start": {
+													"line": 3,
+													"column": 9
+												},
+												"end": {
+													"line": 3,
+													"column": 10
+												}
+											},
+											"name": "b"
+										},
+										"value": {
+											"type": "Identifier",
+											"start": 83,
+											"end": 84,
+											"loc": {
+												"start": {
+													"line": 3,
+													"column": 9
+												},
+												"end": {
+													"line": 3,
+													"column": 10
+												}
+											},
+											"name": "b"
+										},
+										"kind": "init"
+									}
+								]
+							},
+							"init": {
+								"type": "Identifier",
+								"start": 89,
+								"end": 90,
+								"loc": {
+									"start": {
+										"line": 3,
+										"column": 15
+									},
+									"end": {
+										"line": 3,
+										"column": 16
+									}
+								},
+								"name": "c"
+							}
+						}
+					],
+					"kind": "const"
+				}
+			},
+			{
+				"type": "Text",
+				"start": 91,
+				"end": 92,
+				"raw": "\n",
+				"data": "\n"
+			},
+			{
+				"type": "ExpressionTag",
+				"start": 92,
+				"end": 100,
+				"expression": {
+					"type": "Identifier",
+					"start": 93,
+					"end": 99,
+					"loc": {
+						"start": {
+							"line": 4,
+							"column": 1
+						},
+						"end": {
+							"line": 4,
+							"column": 7
+						}
+					},
+					"name": "letter"
+				}
+			}
+		]
+	},
+	"options": null,
+	"comments": []
+}

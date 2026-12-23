@@ -1,12 +1,16 @@
 //! `svelte/no-not-function-handler` — disallow non-function event handlers.
 //! ⭐ Recommended
 
-use crate::ast::{Attribute, AttributeValue, AttributeValuePart, DirectiveKind, TemplateNode};
+use super::attribute_parts::is_shorthand_attribute;
+use super::declaration_kind;
+use crate::ast::{Attribute, DirectiveKind, TemplateNode};
+use crate::linter::component_program::ComponentProgram;
 use crate::linter::{walk_template_nodes, LintContext, Rule};
 use oxc::ast::ast::{Expression, VariableDeclarationKind};
 use oxc::ast::AstKind;
-use oxc::semantic::Semantic;
-use oxc::span::Span;
+use oxc::semantic::SymbolId;
+use oxc::span::GetSpan;
+use rustc_hash::FxHashSet;
 
 pub struct NoNotFunctionHandler;
 
@@ -19,67 +23,48 @@ impl Rule for NoNotFunctionHandler {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let mut findings: Vec<(String, Span)> = Vec::new();
+    fn run(&self, ctx: &mut LintContext) {
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             let TemplateNode::Element(el) = node else {
                 return;
             };
             for (idx, attr) in el.attributes.iter().enumerate() {
-                match attr {
-                    // `on:event={…}` directive — typed AST is in attribute_meta[idx].
-                    Attribute::Directive {
-                        kind: DirectiveKind::EventHandler,
-                        ..
-                    } => {
-                        let Some(expr) = el.attribute_expression_ast(idx) else {
-                            continue;
-                        };
-                        check_handler(expr, ctx, &mut findings, attr_value_span(attr));
+                let is_handler = match attr {
+                    Attribute::Directive { kind, .. } => {
+                        matches!(kind, DirectiveKind::EventHandler)
                     }
-                    // `onclick={…}` Svelte-5 / HTML on-attribute. Restricted to
-                    // names matching the curated `is_event_name` test.
-                    Attribute::NormalAttribute { name, value, .. } if is_event_name(name) => {
-                        match value {
-                            AttributeValue::Expression(_) => {
-                                let Some(expr) = el.attribute_expression_ast(idx) else {
-                                    continue;
-                                };
-                                check_handler(expr, ctx, &mut findings, attr_value_span(attr));
-                            }
-                            AttributeValue::Concat(parts) => {
-                                for (part_idx, part) in parts.iter().enumerate() {
-                                    if !matches!(part, AttributeValuePart::Expression(_)) {
-                                        continue;
-                                    }
-                                    let Some(expr) =
-                                        el.attribute_part_expression_ast(idx, part_idx)
-                                    else {
-                                        continue;
-                                    };
-                                    let span = el
-                                        .attribute_meta
-                                        .get(idx)
-                                        .and_then(|m| m.parts.get(part_idx))
-                                        .and_then(|p| p.expression_span)
-                                        .unwrap_or_else(|| attr_value_span(attr));
-                                    check_handler(expr, ctx, &mut findings, span);
-                                }
-                            }
-                            _ => {}
-                        }
+                    Attribute::NormalAttribute { name, .. } => {
+                        is_event_attribute(name) && !is_shorthand_attribute(el, idx)
                     }
-                    _ => {}
+                    Attribute::Spread { .. } => false,
+                };
+                if !is_handler {
+                    continue;
+                }
+                let Some(program) = ctx.component_program() else {
+                    return;
+                };
+                let meta = &el.attribute_meta[idx];
+                let parts = meta.parts.iter().filter_map(|part| part.expression_span);
+                for content in meta.expression_span.into_iter().chain(parts) {
+                    let Some(expression) = program.expression_at(content) else {
+                        continue;
+                    };
+                    let (Some(phrase), Some(span)) = (
+                        value_phrase(&program, expression),
+                        program.source_span(expression.span()),
+                    ) else {
+                        continue;
+                    };
+                    ctx.diagnostic(format!("Unexpected {phrase} in event handler."), span);
                 }
             }
         });
-        for (msg, span) in findings {
-            ctx.diagnostic(msg, span);
-        }
     }
 }
 
-const EVENT_BASE_NAMES: &[&str] = &[
+/// Events that take part in `on<event>` and `on<event>capture` attributes.
+const EVENTS: &[&str] = &[
     "abort",
     "animationend",
     "animationiteration",
@@ -125,7 +110,6 @@ const EVENT_BASE_NAMES: &[&str] = &[
     "fullscreenerror",
     "gamepadconnected",
     "gamepaddisconnected",
-    "gotpointer",
     "gotpointercapture",
     "input",
     "introend",
@@ -138,7 +122,6 @@ const EVENT_BASE_NAMES: &[&str] = &[
     "loadeddata",
     "loadedmetadata",
     "loadstart",
-    "lostpointer",
     "lostpointercapture",
     "message",
     "messageerror",
@@ -193,53 +176,31 @@ const EVENT_BASE_NAMES: &[&str] = &[
     "wheel",
 ];
 
-/// True for Svelte 5 event-handler attributes from vendor's `EVENT_NAMES`
-/// table: `on${event}` and `on${event}capture`.
-fn is_event_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("on") else {
-        return false;
-    };
-    let base = rest.strip_suffix("capture").unwrap_or(rest);
-    EVENT_BASE_NAMES.contains(&base)
+/// Events without a `capture` variant.
+const NO_CAPTURE: &[&str] = &[
+    "gamepadconnected",
+    "gamepaddisconnected",
+    "mouseenter",
+    "mouseleave",
+];
+
+fn is_event_attribute(name: &str) -> bool {
+    name.strip_prefix("on").is_some_and(|event| {
+        EVENTS.contains(&event)
+            || event
+                .strip_suffix("capture")
+                .is_some_and(|event| EVENTS.contains(&event) && !NO_CAPTURE.contains(&event))
+    })
 }
 
-fn attr_value_span(attr: &Attribute) -> Span {
-    match attr {
-        Attribute::NormalAttribute { span, .. } | Attribute::Directive { span, .. } => *span,
-        Attribute::Spread { span } => *span,
-    }
-}
-
-fn check_handler<'a>(
-    expr: &'a Expression<'a>,
-    ctx: &LintContext<'a>,
-    findings: &mut Vec<(String, Span)>,
-    span: Span,
-) {
-    // Vendor's `findRootExpression`: follow `const` aliases all the way down.
-    let resolved = if let Expression::Identifier(id) = expr {
-        ctx.instance_semantic
-            .and_then(|sem| resolve_const_init(id.name.as_str(), sem))
-            .unwrap_or(expr)
-    } else {
-        expr
-    };
-    if let Some(phrase) = non_function_phrase(resolved) {
-        findings.push((format!("Unexpected {} in event handler.", phrase), span));
-    }
-}
-
-/// Vendor's PHRASES table. `null` literal returns `None` (vendor's
-/// `node.value == null` short-circuit), so `onclick={null}` is silently
-/// allowed. `NewExpression` is *not* in the table — `new Decorator()` may
-/// well return a function.
-fn non_function_phrase(expr: &Expression<'_>) -> Option<&'static str> {
-    match expr {
+/// What a value that can't be a function is called, or `None` if it may be one.
+/// `null` is allowed, it removes the handler.
+fn non_function_phrase(expression: &Expression<'_>) -> Option<&'static str> {
+    match expression.without_parentheses() {
         Expression::ArrayExpression(_) => Some("array"),
         Expression::ObjectExpression(_) => Some("object"),
         Expression::ClassExpression(_) => Some("class"),
-        Expression::StringLiteral(_) => Some("string value"),
-        Expression::TemplateLiteral(_) => Some("string value"),
+        Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some("string value"),
         Expression::BooleanLiteral(_) => Some("boolean value"),
         Expression::NumericLiteral(_) => Some("number value"),
         Expression::BigIntLiteral(_) => Some("bigint value"),
@@ -248,39 +209,35 @@ fn non_function_phrase(expr: &Expression<'_>) -> Option<&'static str> {
     }
 }
 
-/// Look up `name` in the instance-script root scope. If it's bound by
-/// `const X = init`, return `init` (recursively, so chains of `const`
-/// renames are followed). Otherwise `None`.
-fn resolve_const_init<'a>(name: &str, sem: &'a Semantic<'a>) -> Option<&'a Expression<'a>> {
-    let scoping = sem.scoping();
-    let sid = scoping.find_binding(scoping.root_scope_id(), name.into())?;
-    if scoping
-        .symbol_flags(sid)
-        .intersects(oxc::semantic::SymbolFlags::Function)
-    {
-        return None;
+/// Like [`non_function_phrase`], but follows `const` variables to their value.
+fn value_phrase<'a>(
+    program: &ComponentProgram<'a>,
+    expression: &'a Expression<'a>,
+) -> Option<&'static str> {
+    let mut expression = expression;
+    let mut visited = FxHashSet::default();
+    while let Expression::Identifier(identifier) = expression {
+        let symbol = program
+            .symbol_of(identifier)
+            .or_else(|| subscribed_store(program, &identifier.name))?;
+        if !visited.insert(symbol) {
+            return None;
+        }
+        let declaration = program.semantic.scoping().symbol_declaration(symbol);
+        let AstKind::VariableDeclarator(declarator) = program.semantic.nodes().kind(declaration)
+        else {
+            return None;
+        };
+        if declaration_kind(&program.semantic, declarator) != Some(VariableDeclarationKind::Const) {
+            return None;
+        }
+        expression = declarator.init.as_ref()?;
     }
-    let decl_node_id = scoping.symbol_declaration(sid);
-    let nodes = sem.nodes();
-    let vd = std::iter::once(decl_node_id)
-        .chain(nodes.ancestor_ids(decl_node_id))
-        .find_map(|aid| match nodes.kind(aid) {
-            AstKind::VariableDeclarator(vd) => Some(vd),
-            _ => None,
-        })?;
-    let decl_kind = std::iter::once(decl_node_id)
-        .chain(nodes.ancestor_ids(decl_node_id))
-        .find_map(|aid| match nodes.kind(aid) {
-            AstKind::VariableDeclaration(d) => Some(d.kind),
-            _ => None,
-        })?;
-    if decl_kind != VariableDeclarationKind::Const {
-        return None;
-    }
-    let init = vd.init.as_ref()?;
-    // Recursively follow chained const aliases.
-    if let Expression::Identifier(inner) = init {
-        return resolve_const_init(inner.name.as_str(), sem).or(Some(init));
-    }
-    Some(init)
+    non_function_phrase(expression)
+}
+
+/// `$store` reads the store held by the variable `store`.
+fn subscribed_store(program: &ComponentProgram<'_>, name: &str) -> Option<SymbolId> {
+    let scoping = program.semantic.scoping();
+    scoping.find_binding(scoping.root_scope_id(), name.strip_prefix('$')?.into())
 }

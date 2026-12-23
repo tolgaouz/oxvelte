@@ -1,9 +1,11 @@
-//! `svelte/no-goto-without-base` — require goto to use base path.
+//! `svelte/no-goto-without-base` — disallow using `goto()` without the base path.
 
+use super::reference_tracker::Trace;
+use super::sveltekit::{is_absolute_url, navigation_calls, path_references, uses_kit};
 use crate::linter::{LintContext, Rule};
-use oxc::ast::ast::{Expression, ImportDeclarationSpecifier, ModuleExportName, Statement};
-use oxc::ast::AstKind;
+use oxc::ast::ast::{Expression, TemplateLiteral};
 use oxc::span::{GetSpan, Span};
+use rustc_hash::FxHashSet;
 
 pub struct NoGotoWithoutBase;
 
@@ -17,182 +19,63 @@ impl Rule for NoGotoWithoutBase {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let Some(semantic) = ctx.instance_semantic else {
+        if !uses_kit(ctx, 1..=2) {
+            return;
+        }
+        let Some(program) = ctx.component_program() else {
             return;
         };
-        let content_offset = ctx.instance_content_offset;
-        let program = semantic.nodes().program();
-
-        // Resolve the local names bound to `goto` (from `$app/navigation`) and
-        // `base` (from `$app/paths`). Namespace imports resolve to `ns.goto`
-        // and `ns.base` for call-callee matching.
-        let mut goto_names: Vec<String> = Vec::new();
-        let mut base_name: Option<String> = None;
-        for stmt in &program.body {
-            let Statement::ImportDeclaration(imp) = stmt else {
+        let base_references =
+            path_references(&program, |name| (name == "base").then_some(Trace::Read));
+        for navigation in navigation_calls(&program) {
+            let Some(url) = navigation.call.arguments.first() else {
                 continue;
             };
-            let src = imp.source.value.as_str();
-            let Some(specifiers) = &imp.specifiers else {
-                continue;
-            };
-            for spec in specifiers {
-                match spec {
-                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                        let imported_name = match &s.imported {
-                            ModuleExportName::IdentifierName(n) => n.name.as_str(),
-                            ModuleExportName::IdentifierReference(n) => n.name.as_str(),
-                            ModuleExportName::StringLiteral(l) => l.value.as_str(),
-                        };
-                        if src == "$app/navigation" && imported_name == "goto" {
-                            goto_names.push(s.local.name.to_string());
-                        }
-                        if src == "$app/paths" && imported_name == "base" {
-                            base_name = Some(s.local.name.to_string());
-                        }
-                    }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                        if src == "$app/navigation" {
-                            goto_names.push(format!("{}.goto", s.local.name));
-                        }
-                        if src == "$app/paths" {
-                            base_name = Some(format!("{}.base", s.local.name));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if goto_names.is_empty() {
-            return;
-        }
-
-        for node in semantic.nodes().iter() {
-            let AstKind::CallExpression(ce) = node.kind() else {
-                continue;
-            };
-            let callee_text = callee_static_name(&ce.callee);
-            let Some(callee_text) = callee_text else {
-                continue;
-            };
-            if !goto_names.iter().any(|g| g == &callee_text) {
+            let is_allowed = navigation.name != "goto"
+                || url
+                    .as_expression()
+                    .is_some_and(|url| is_allowed(url, &base_references));
+            if is_allowed {
                 continue;
             }
-            let Some(first_arg) = ce.arguments.first().and_then(|a| a.as_expression()) else {
-                continue;
-            };
-            // `goto(base + '/foo/')` / `` goto(`${base}/foo/`) `` — prefix use is fine.
-            if let Some(bn) = &base_name {
-                if arg_uses_base(first_arg, bn) {
-                    continue;
-                }
+            if let Some(span) = program.source_span(url.span()) {
+                ctx.diagnostic(
+                    "Found a goto() call with a url that isn't prefixed with the base path.",
+                    span,
+                );
             }
-            // Only flag arguments we can analyze as path literals (string, template,
-            // or binary `+` chains starting with one). Dynamic arguments like
-            // `goto(someVar)` or `goto(getPath())` are left alone.
-            let Some(leading_path) = leading_string_prefix(first_arg) else {
-                continue;
-            };
-            if is_absolute_url(&leading_path) {
-                continue;
-            }
-            let callee_span = ce.callee.span();
-            let s = content_offset + callee_span.start;
-            let e = content_offset + callee_span.end + 1; // include `(`
-            ctx.diagnostic(
-                "Use `base` from `$app/paths` when calling `goto` with an absolute path.",
-                Span::new(s, e),
-            );
         }
     }
 }
 
-/// Return the leading static string prefix of a path-like expression. Returns
-/// `None` if we can't statically determine a prefix (dynamic expression).
-fn leading_string_prefix(expr: &Expression<'_>) -> Option<String> {
-    match expr {
-        Expression::StringLiteral(l) => Some(l.value.to_string()),
-        Expression::TemplateLiteral(t) => t.quasis.first().map(|q| {
-            q.value
-                .cooked
-                .as_deref()
-                .unwrap_or(q.value.raw.as_str())
-                .to_string()
-        }),
-        Expression::BinaryExpression(b)
-            if b.operator == oxc::syntax::operator::BinaryOperator::Addition =>
-        {
-            leading_string_prefix(&b.left)
+fn is_allowed(url: &Expression<'_>, base_references: &FxHashSet<Span>) -> bool {
+    match url {
+        Expression::BinaryExpression(binary) => is_base(&binary.left, base_references),
+        Expression::TemplateLiteral(template) => {
+            leading_expression(template).is_some_and(|first| is_base(first, base_references))
         }
-        _ => None,
+        Expression::StringLiteral(literal) => literal.value.as_str().is_some_and(is_absolute_url),
+        _ => false,
     }
 }
 
-/// Extract the static name of a call's callee: `foo` or `ns.foo`. Returns None
-/// for computed accesses, call chains, etc.
-fn callee_static_name(callee: &Expression<'_>) -> Option<String> {
-    match callee {
-        Expression::Identifier(id) => Some(id.name.to_string()),
-        Expression::StaticMemberExpression(mem) => {
-            if let Expression::Identifier(id) = &mem.object {
-                Some(format!("{}.{}", id.name, mem.property.name))
-            } else {
-                None
-            }
-        }
-        _ => None,
+/// The expression a template literal starts with, if no text comes before it.
+pub(super) fn leading_expression<'t, 'a>(
+    template: &'t TemplateLiteral<'a>,
+) -> Option<&'t Expression<'a>> {
+    let first = template.quasis.first()?;
+    if first.value.raw.is_empty() {
+        template.expressions.first()
+    } else {
+        None
     }
 }
 
-fn is_absolute_url(path: &str) -> bool {
-    path.starts_with("http://")
-        || path.starts_with("https://")
-        || path.starts_with("mailto:")
-        || path.starts_with("tel:")
-        || path.starts_with("//")
-}
-
-/// Does the argument expression use `base` as a PREFIX (not just somewhere)?
-/// Only the leftmost position counts — `'/foo/' + base` and `` `/foo/${base}` ``
-/// are NOT prefixed and should still be flagged.
-fn arg_uses_base(expr: &Expression<'_>, base_name: &str) -> bool {
-    match expr {
-        Expression::TemplateLiteral(t) => {
-            // Base-prefixed template: first quasi is empty and first interpolation is base.
-            if let (Some(first_quasi), Some(first_expr)) = (t.quasis.first(), t.expressions.first())
-            {
-                let first_text = first_quasi
-                    .value
-                    .cooked
-                    .as_deref()
-                    .unwrap_or(first_quasi.value.raw.as_str());
-                if first_text.is_empty() && is_base_ref(first_expr, base_name) {
-                    return true;
-                }
-            }
-            false
-        }
-        Expression::BinaryExpression(b)
-            if b.operator == oxc::syntax::operator::BinaryOperator::Addition =>
-        {
-            // Base-prefixed concat: leftmost operand is base (recursively).
-            arg_uses_base(&b.left, base_name) || is_base_ref(&b.left, base_name)
-        }
-        _ => is_base_ref(expr, base_name),
-    }
-}
-
-/// Is this expression a direct reference to `base`?
-fn is_base_ref(expr: &Expression<'_>, base_name: &str) -> bool {
-    match expr {
-        Expression::Identifier(id) => id.name == base_name,
-        Expression::StaticMemberExpression(mem) => {
-            if let Expression::Identifier(id) = &mem.object {
-                let composed = format!("{}.{}", id.name, mem.property.name);
-                composed == base_name
-            } else {
-                false
-            }
+fn is_base(expression: &Expression<'_>, base_references: &FxHashSet<Span>) -> bool {
+    match expression {
+        Expression::Identifier(identifier) => base_references.contains(&identifier.span),
+        Expression::StaticMemberExpression(member) => {
+            base_references.contains(&member.property.span)
         }
         _ => false,
     }

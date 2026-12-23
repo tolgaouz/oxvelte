@@ -1,11 +1,11 @@
 //! `svelte/valid-style-parse` — report style parsing errors in `<style>` blocks.
 
+use super::postcss::{self, Syntax, SyntaxError};
+use crate::ast::Style;
 use crate::linter::{LintContext, Rule};
-use crate::parser::css::parse_css;
+use std::path::Path;
 
 pub struct ValidStyleParse;
-
-const SUPPORTED_STYLE_LANGS: &[&str] = &["css", "scss", "less", "postcss", "stylus", "sass"];
 
 impl Rule for ValidStyleParse {
     fn name(&self) -> &'static str {
@@ -14,43 +14,48 @@ impl Rule for ValidStyleParse {
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
         let Some(style) = &ctx.ast.css else { return };
-        if style.content.trim().is_empty() {
-            return;
-        }
-        if let Some(lang) = &style.lang {
-            if !SUPPORTED_STYLE_LANGS.contains(&lang.as_str()) {
-                ctx.diagnostic(
-                    format!("Found unsupported style element language \"{}\"", lang),
-                    style.span,
-                );
-                return;
-            }
-        }
-        // Upstream reports parser-service style context failures. Until this
-        // project has dedicated preprocessors for every style lang, the
-        // Svelte-compatible CSS parser is the canonical syntax check here.
-        let tag_text = &ctx.source[style.span.start as usize..style.span.end as usize];
-        let cs = tag_text
-            .find('>')
-            .map(|p| style.span.start + p as u32 + 1)
-            .unwrap_or(style.span.start);
-        let parsed = parse_css(&style.content, cs);
-        let err_pos = if let Some(error) = parsed.errors.first() {
-            Some(error.position as u32)
-        } else if !parsed.error_positions.is_empty() {
-            Some(parsed.error_positions[0] as u32)
-        } else if !style.content[parsed.position..].trim().is_empty() {
-            Some(parsed.position as u32)
-        } else {
-            None
-        };
-        if let Some(ep) = err_pos {
+        let Some(syntax) = style_syntax(style) else {
+            let lang = style.lang.as_deref().unwrap_or_default();
             ctx.diagnostic(
-                "CSS parsing error in <style> block.",
-                oxc::span::Span::new(cs + ep, style.span.end),
+                format!("Found unsupported style element language \"{lang}\""),
+                style.span,
+            );
+            return;
+        };
+        if let Err(error) = postcss::parse(&style.content, syntax) {
+            let message = postcss_message(&error, &style.content, ctx.file_path.as_deref());
+            ctx.diagnostic(
+                format!("Error parsing style element. Error message: \"{message}\""),
+                style.span,
             );
         }
     }
+}
+
+/// The syntax svelte-eslint-parser uses for a style element, or `None` if it has no parser for it.
+pub(super) fn style_syntax(style: &Style) -> Option<Syntax> {
+    match style.lang.as_deref() {
+        None | Some("css" | "postcss") => Some(Syntax::Css),
+        Some("scss") => Some(Syntax::Scss),
+        Some(_) => None,
+    }
+}
+
+/// `file:line:column: reason`, with the position inside the style content like PostCSS has it.
+fn postcss_message(error: &SyntaxError, css: &str, file_path: Option<&str>) -> String {
+    let file = file_path.map_or("<css input>".to_string(), |path| {
+        let relative = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| Path::new(path).strip_prefix(cwd).ok());
+        relative
+            .map_or(path.into(), |relative| relative.to_string_lossy())
+            .replace('\\', "/")
+    });
+    let before = &css[..error.offset];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column = before[line_start..].encode_utf16().count() + 1;
+    format!("{file}:{line}:{column}: {}", error.message)
 }
 
 #[cfg(test)]

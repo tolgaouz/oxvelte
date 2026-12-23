@@ -3,6 +3,7 @@
 
 use crate::ast::{Attribute, DirectiveKind, TemplateNode};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
+use crate::parser::template::parse_tag_attributes;
 
 pub struct MaxAttributesPerLine;
 
@@ -36,6 +37,7 @@ impl Rule for MaxAttributesPerLine {
         let multiline_max = get_opt("multiline");
 
         let source = ctx.source;
+        let ast = ctx.ast;
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(
                 source
@@ -52,32 +54,34 @@ impl Rule for MaxAttributesPerLine {
                 .saturating_sub(1)
         };
 
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
+        let mut check_tag = |attrs: &[Attribute], start: u32, end: u32| {
+            if attrs.is_empty() {
+                return;
+            }
+            if offset_to_line(start as usize) == offset_to_line(end as usize) {
+                if attrs.len() > singleline_max {
+                    report_attribute(singleline_max, attrs, source, ctx);
+                }
+                return;
+            }
+            for group in group_attr_indices_by_line(attrs, &offset_to_line) {
+                if group.len() > multiline_max {
+                    report_attribute(group[multiline_max], attrs, source, ctx);
+                }
+            }
+        };
+
+        let scripts = [&ast.module, &ast.instance].into_iter().flatten();
+        for (span, attrs_span) in scripts
+            .map(|script| (script.span, script.attrs_span))
+            .chain(ast.css.iter().map(|style| (style.span, style.attrs_span)))
+        {
+            let attrs = parse_tag_attributes(source, attrs_span);
+            check_tag(&attrs, span.start, attrs_span.end);
+        }
+        walk_template_nodes(&ast.html, &mut |node| {
             if let TemplateNode::Element(el) = node {
-                let attrs = &el.attributes;
-                if attrs.is_empty() {
-                    return;
-                }
-
-                let el_start = el.span.start as usize;
-
-                let opening_tag_end_line = offset_to_line(el.start_tag_end as usize);
-
-                let opening_start_line = offset_to_line(el_start);
-                let is_singleline = opening_start_line == opening_tag_end_line;
-
-                if is_singleline {
-                    if attrs.len() > singleline_max {
-                        report_attribute(singleline_max, attrs, source, ctx);
-                    }
-                } else {
-                    let groups = group_attr_indices_by_line(attrs, &offset_to_line);
-                    for group in groups {
-                        if group.len() > multiline_max {
-                            report_attribute(group[multiline_max], attrs, source, ctx);
-                        }
-                    }
-                }
+                check_tag(&el.attributes, el.span.start, el.start_tag_end);
             }
         });
     }
@@ -104,17 +108,11 @@ fn report_attribute(index: usize, attrs: &[Attribute], source: &str, ctx: &mut L
     );
 }
 
+/// The attribute's name, or all of it when it has no plain name.
 fn attr_name(attr: &Attribute, source: &str) -> String {
     match attr {
-        Attribute::NormalAttribute { name, .. } => name.clone(),
-        Attribute::Spread { span } => {
-            let start = span.start as usize;
-            let end = span.end as usize;
-            if end <= source.len() {
-                source[start..end].to_string()
-            } else {
-                "{...}".to_string()
-            }
+        Attribute::NormalAttribute { name, .. } if name != "generics" && name != "@attach" => {
+            name.clone()
         }
         Attribute::Directive {
             kind,
@@ -122,13 +120,10 @@ fn attr_name(attr: &Attribute, source: &str) -> String {
             modifiers,
             ..
         } => {
-            let mut label = format!("{}:{name}", directive_prefix(kind));
-            for modifier in modifiers {
-                label.push('|');
-                label.push_str(modifier);
-            }
-            label
+            let modifiers: String = modifiers.iter().map(|m| format!("|{m}")).collect();
+            format!("{}:{name}{modifiers}", directive_prefix(kind))
         }
+        _ => attr_span(attr).source_text(source).to_string(),
     }
 }
 

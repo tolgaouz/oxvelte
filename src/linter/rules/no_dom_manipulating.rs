@@ -1,20 +1,22 @@
-//! `svelte/no-dom-manipulating` — disallow DOM manipulating.
+//! `svelte/no-dom-manipulating` — disallow direct DOM manipulation.
 //! ⭐ Recommended
 
-use crate::ast::{Attribute, AttributeValue, AttributeValuePart, DirectiveKind, TemplateNode};
-use crate::linter::{walk_template_nodes, LintContext, Rule};
-use oxc::ast::ast::{AssignmentTarget, Expression};
+use super::component_model::{member_name, ComponentModel, Slot};
+use crate::ast::{Attribute, DirectiveKind, ElementKind, SvelteSpecial};
+use crate::linter::{LintContext, Rule};
+use oxc::ast::ast::Expression;
 use oxc::ast::AstKind;
-use oxc::semantic::SymbolId;
-use oxc::span::Span;
-use rustc_hash::FxHashSet;
+use oxc::semantic::{NodeId, SymbolId};
+use oxc::span::{GetSpan, Span};
 
-const DOM_METHODS: &[&str] = &[
+const MESSAGE: &str = "Don't manipulate the DOM directly. The Svelte runtime can get confused if there is a difference between the actual DOM and the DOM expected by the Svelte runtime.";
+
+const DOM_MANIPULATING_METHODS: &[&str] = &[
     "appendChild",
-    "removeChild",
     "insertBefore",
-    "replaceChild",
     "normalize",
+    "removeChild",
+    "replaceChild",
     "after",
     "append",
     "before",
@@ -27,7 +29,7 @@ const DOM_METHODS: &[&str] = &[
     "replaceWith",
 ];
 
-const DOM_PROPS: &[&str] = &[
+const DOM_MANIPULATING_PROPERTIES: &[&str] = &[
     "textContent",
     "innerHTML",
     "outerHTML",
@@ -47,233 +49,72 @@ impl Rule for NoDomManipulating {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        // 1. Collect variable NAMES bound via `bind:this={var}` on native elements.
-        let mut bound_names = FxHashSet::default();
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
-            let TemplateNode::Element(el) = node else {
-                return;
-            };
-            let is_native = match el.kind() {
-                crate::ast::ElementKind::Html => true,
-                crate::ast::ElementKind::Component => false,
-                crate::ast::ElementKind::SvelteSpecial(s) => {
-                    matches!(s, crate::ast::SvelteSpecial::Element)
-                }
-            };
-            if !is_native {
-                return;
-            }
-            for attr in &el.attributes {
-                let Attribute::Directive {
-                    kind: DirectiveKind::Binding,
-                    name,
-                    value,
-                    ..
-                } = attr
-                else {
-                    continue;
-                };
-                if name != "this" {
-                    continue;
-                }
-                // The value for `bind:this={var}` should reference a single identifier.
-                match value {
-                    AttributeValue::Expression(expr) => {
-                        let n = expr.trim();
-                        if !n.is_empty() && n.chars().all(is_ident_char) {
-                            bound_names.insert(n.to_string());
-                        }
-                    }
-                    AttributeValue::Concat(parts) => {
-                        // `bind:this="{var}"` — one Expression part.
-                        if parts.len() == 1 {
-                            if let AttributeValuePart::Expression(expr) = &parts[0] {
-                                let n = expr.trim();
-                                if !n.is_empty() && n.chars().all(is_ident_char) {
-                                    bound_names.insert(n.to_string());
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        });
-        if bound_names.is_empty() {
-            return;
-        }
-
-        let Some(semantic) = ctx.instance_semantic else {
+        let Some(component) = ctx.component_model() else {
             return;
         };
-        let content_offset = ctx.instance_content_offset;
-        let scoping = semantic.scoping();
-
-        // 2. Resolve each bound name to a symbol in the instance root scope.
-        //    Only variables declared with `let`/`var` at top level qualify — this
-        //    matches the vendor's `let foo` filter and avoids imports of
-        //    components (which are not bound to DOM even if named the same).
-        let mut bound_symbols = FxHashSet::<SymbolId>::default();
-        for name in &bound_names {
-            if let Some(sid) = scoping.find_binding(scoping.root_scope_id(), name.as_str().into()) {
-                let flags = scoping.symbol_flags(sid);
-                // Accept `let`/`var`/parameter-like bindings; skip `const`
-                // (which is fine since bind:this requires assignable binding).
-                if flags.intersects(
-                    oxc::semantic::SymbolFlags::BlockScopedVariable
-                        | oxc::semantic::SymbolFlags::FunctionScopedVariable,
-                ) && !flags.intersects(oxc::semantic::SymbolFlags::ConstVariable)
+        for symbol in dom_variables(&component) {
+            for reference in component.references(symbol) {
+                if let Some(span) = manipulation(&component, reference.node_id())
+                    .and_then(|span| component.source_span(span))
                 {
-                    bound_symbols.insert(sid);
+                    ctx.diagnostic(MESSAGE, span);
                 }
             }
-        }
-        if bound_symbols.is_empty() {
-            return;
-        }
-
-        let nodes = semantic.nodes();
-        let msg = "Don't manipulate the DOM directly. The Svelte runtime can get confused if there is a difference between the actual DOM and the DOM expected by the Svelte runtime.";
-
-        // 3. DOM method calls: `foo.remove()`, `foo?.remove()`, `(foo?.remove)()`.
-        for node in nodes.iter() {
-            let AstKind::CallExpression(ce) = node.kind() else {
-                continue;
-            };
-            // Unwrap the callee: parens, chain expression.
-            let callee = strip_wrappers(&ce.callee);
-            let Some((base_sym, method, end_span)) =
-                base_symbol_and_tail(callee, scoping, semantic)
-            else {
-                continue;
-            };
-            if !bound_symbols.contains(&base_sym) {
-                continue;
-            }
-            if !DOM_METHODS.contains(&method) {
-                continue;
-            }
-            let s = content_offset + ce.span.start;
-            let e = content_offset + end_span.end;
-            ctx.diagnostic(msg, Span::new(s, e));
-        }
-
-        // 4. DOM property assignments: `foo.textContent = 'x'`, `foo.innerHTML += 'x'`.
-        for node in nodes.iter() {
-            let AstKind::AssignmentExpression(ae) = node.kind() else {
-                continue;
-            };
-            let Some((base_sym, prop, end_span)) =
-                assignment_target_tail(&ae.left, scoping, semantic)
-            else {
-                continue;
-            };
-            if !bound_symbols.contains(&base_sym) {
-                continue;
-            }
-            if !DOM_PROPS.contains(&prop) {
-                continue;
-            }
-            let s = content_offset + ae.span.start;
-            let e = content_offset + end_span.end;
-            ctx.diagnostic(msg, Span::new(s, e));
         }
     }
 }
 
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
-}
-
-/// Strip `ParenthesizedExpression` and `ChainExpression` wrappers to get the
-/// underlying expression — e.g. `(foo?.remove)` → `foo?.remove`.
-fn strip_wrappers<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expr {
-        Expression::ParenthesizedExpression(p) => strip_wrappers(&p.expression),
-        Expression::ChainExpression(c) => {
-            // ChainExpression's `expression` is a ChainElement; downcast to Expression.
-            match &c.expression {
-                oxc::ast::ast::ChainElement::CallExpression(_ce) => expr, // keep the chain as-is
-                _ => expr,
+/// Top-level variables bound to an HTML element with `bind:this={variable}`.
+fn dom_variables(component: &ComponentModel<'_>) -> Vec<SymbolId> {
+    let mut variables = Vec::new();
+    for (slot, expression) in component.template_expressions() {
+        let (Slot::Attribute { element, index }, Expression::Identifier(id)) = (slot, expression)
+        else {
+            continue;
+        };
+        let is_bind_this = matches!(
+            &element.attributes[index],
+            Attribute::Directive { kind: DirectiveKind::Binding, name, .. } if name == "this"
+        );
+        let is_html_element = matches!(
+            element.kind(),
+            ElementKind::Html | ElementKind::SvelteSpecial(SvelteSpecial::Element)
+        );
+        if !is_bind_this || !is_html_element {
+            continue;
+        }
+        if let Some(symbol) = component.resolve(id) {
+            if component.is_top_level(symbol) && !variables.contains(&symbol) {
+                variables.push(symbol);
             }
         }
-        _ => expr,
     }
+    variables
 }
 
-/// For a call callee like `foo.method` or `foo?.method`, find the method
-/// name and the base identifier's symbol id. ONLY matches single-hop
-/// accesses — `foo.bar.method()` and `foo.classList.remove()` are not
-/// flagged since the method is called on an intermediate object, not on
-/// the bound element itself.
-fn base_symbol_and_tail<'a>(
-    callee: &'a Expression<'a>,
-    scoping: &oxc::semantic::Scoping,
-    semantic: &'a oxc::semantic::Semantic<'a>,
-) -> Option<(SymbolId, &'a str, Span)> {
-    let (mem_obj, prop, end) = match callee {
-        Expression::StaticMemberExpression(m) => (&m.object, m.property.name.as_str(), m.span),
-        Expression::ComputedMemberExpression(m) => {
-            (&m.object, computed_property_name(&m.expression)?, m.span)
-        }
-        Expression::ChainExpression(c) => match &c.expression {
-            oxc::ast::ast::ChainElement::StaticMemberExpression(m) => {
-                (&m.object, m.property.name.as_str(), m.span)
-            }
-            oxc::ast::ast::ChainElement::ComputedMemberExpression(m) => {
-                (&m.object, computed_property_name(&m.expression)?, m.span)
-            }
-            oxc::ast::ast::ChainElement::CallExpression(ce) => match &ce.callee {
-                Expression::StaticMemberExpression(m) => {
-                    (&m.object, m.property.name.as_str(), m.span)
-                }
-                Expression::ComputedMemberExpression(m) => {
-                    (&m.object, computed_property_name(&m.expression)?, m.span)
-                }
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
-    };
-    // Require the object to be the bound identifier directly — no intermediate
-    // property access.
-    let base_id = match mem_obj {
-        Expression::Identifier(id) => id,
-        _ => return None,
-    };
-    let sid = scoping.get_reference(base_id.reference_id()).symbol_id()?;
-    let _ = semantic;
-    Some((sid, prop, end))
-}
-
-/// Same single-hop constraint for assignment targets.
-fn assignment_target_tail<'a>(
-    target: &'a AssignmentTarget<'a>,
-    scoping: &oxc::semantic::Scoping,
-    semantic: &'a oxc::semantic::Semantic<'a>,
-) -> Option<(SymbolId, &'a str, Span)> {
-    let (object, prop, span) = match target {
-        AssignmentTarget::StaticMemberExpression(m) => {
-            (&m.object, m.property.name.as_str(), m.span)
-        }
-        AssignmentTarget::ComputedMemberExpression(m) => {
-            (&m.object, computed_property_name(&m.expression)?, m.span)
-        }
-        _ => return None,
-    };
-    let base_id = match object {
-        Expression::Identifier(id) => id,
-        _ => return None,
-    };
-    let sid = scoping.get_reference(base_id.reference_id()).symbol_id()?;
-    let _ = semantic;
-    Some((sid, prop, span))
-}
-
-fn computed_property_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::StringLiteral(lit) => Some(lit.value.as_str()),
-        _ => None,
+/// The span of `element.method` in `element.method()` or `element.property = …`
+/// when that changes the DOM. `element` is the node of the variable.
+fn manipulation(component: &ComponentModel<'_>, element: NodeId) -> Option<Span> {
+    let member = component.parent_id(element);
+    let kind = component.kind(member);
+    if kind.as_member_expression_kind()?.object().span() != component.kind(element).span() {
+        return None;
     }
+    let name = member_name(kind)?;
+    let mut target = member;
+    while matches!(component.parent_kind(target), AstKind::ChainExpression(_)) {
+        target = component.parent_id(target);
+    }
+    let target_span = component.kind(target).span();
+    let manipulates = match component.parent_kind(target) {
+        AstKind::CallExpression(call) => {
+            call.callee.span() == target_span && DOM_MANIPULATING_METHODS.contains(&name.as_str())
+        }
+        AstKind::AssignmentExpression(assignment) => {
+            assignment.left.span() == target_span
+                && DOM_MANIPULATING_PROPERTIES.contains(&name.as_str())
+        }
+        _ => false,
+    };
+    manipulates.then(|| kind.span())
 }

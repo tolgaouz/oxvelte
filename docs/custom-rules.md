@@ -113,6 +113,7 @@ Each template node has `type` (the variant name) and `span`. Other fields depend
 | `RawMustacheTag` | `expression` — emitted from `{@html ...}` |
 | `DebugTag` | `identifiers: string[]` — `{@debug foo, bar}` |
 | `ConstTag` | `declaration` (raw source string) — `{@const x = 1}` |
+| `DeclarationTag` | `declaration` (raw source string, with the keyword) — `{const x = 1}` or `{let x = 1}` |
 | `RenderTag` | `expression` (raw source string) — `{@render foo()}` |
 | `Comment` | `data` |
 | `IfBlock` | `test` (expression source), `consequent` (`Fragment`), `alternate` (`TemplateNode?` — an `IfBlock` for `:else if`, otherwise wraps a Fragment) |
