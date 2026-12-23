@@ -1,56 +1,15 @@
-//! `svelte/max-lines-per-block` — enforce a maximum number of lines in script/style blocks.
+//! `svelte/max-lines-per-block` — enforce a maximum number of lines in component blocks.
 
-use crate::linter::{LintContext, Rule};
+use super::postcss::{self, Syntax, TokenKind};
+use crate::ast::{ElementKind, SvelteSpecial, TemplateNode};
+use crate::linter::{walk_template_nodes, LintContext, Rule};
+use crate::parser::expression::parse_template_expression;
+use oxc::allocator::Allocator;
 use oxc::span::Span;
+use rustc_hash::FxHashSet;
+use serde_json::Value;
 
 pub struct MaxLinesPerBlock;
-
-fn count_lines(content: &str, skip_blank: bool, skip_comments: bool) -> usize {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return 0;
-    }
-    if !skip_blank && !skip_comments {
-        return trimmed.lines().count();
-    }
-    if !skip_comments {
-        return trimmed.lines().filter(|l| !l.trim().is_empty()).count();
-    }
-    let mut in_block = false;
-    trimmed
-        .lines()
-        .filter(|line| {
-            let l = line.trim();
-            !(skip_blank && l.is_empty()) && !classify_line(l, &mut in_block)
-        })
-        .count()
-}
-
-fn classify_line(line: &str, in_block: &mut bool) -> bool {
-    if *in_block {
-        return if let Some(end) = line.find("*/") {
-            *in_block = false;
-            line[end + 2..].trim().is_empty()
-        } else {
-            true
-        };
-    }
-    if line.starts_with("//") {
-        return true;
-    }
-    if line.starts_with("<!--") {
-        return !line.contains("-->") || line[line.find("-->").unwrap() + 3..].trim().is_empty();
-    }
-    if line.starts_with("/*") {
-        return if let Some(end) = line.find("*/") {
-            line[end + 2..].trim().is_empty()
-        } else {
-            *in_block = true;
-            true
-        };
-    }
-    false
-}
 
 impl Rule for MaxLinesPerBlock {
     fn name(&self) -> &'static str {
@@ -58,123 +17,234 @@ impl Rule for MaxLinesPerBlock {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
+        let options = ctx
             .config
             .options
             .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first());
-        let get_bool = |k| {
-            opts.and_then(|o| o.get(k))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        };
-        let get_limit = |k| {
-            opts.and_then(|o| o.get(k))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-        };
-        let (skip_blank, skip_comments) = (get_bool("skipBlankLines"), get_bool("skipComments"));
-        let (script_limit, style_limit, template_limit) = (
-            get_limit("script"),
-            get_limit("style"),
-            get_limit("template"),
-        );
+            .and_then(|options| options.get(0));
+        let option = |key: &str| options.and_then(|options| options.get(key));
+        let max = |key: &str| option(key).and_then(Value::as_u64).map(|max| max as usize);
+        let flag = |key: &str| option(key).and_then(Value::as_bool).unwrap_or(false);
+        let (script_max, style_max, template_max) = (max("script"), max("style"), max("template"));
+        let skip_blank_lines = flag("skipBlankLines");
+        let skip_comments = flag("skipComments");
 
-        let blocks: Vec<(&str, oxc::span::Span, Option<usize>, &str)> = [
-            ctx.ast
-                .instance
-                .as_ref()
-                .map(|s| (s.content.as_str(), s.span, script_limit, "script")),
-            ctx.ast
-                .module
-                .as_ref()
-                .map(|s| (s.content.as_str(), s.span, script_limit, "script")),
-            ctx.ast
-                .css
-                .as_ref()
-                .map(|s| (s.content.as_str(), s.span, style_limit, "style")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        for (content, span, limit, tag) in blocks {
-            if let Some(max) = limit {
-                let lc = count_lines(content, skip_blank, skip_comments);
-                if lc > max {
-                    ctx.diagnostic(
-                        format!(
-                            "<{tag}> block has too many lines ({lc}). Maximum allowed is {max}."
-                        ),
-                        span,
-                    );
-                }
+        let ast = ctx.ast;
+        let lines = Lines::new(ctx.source);
+        let is_blank = |line: usize| skip_blank_lines && lines.text(line).trim().is_empty();
+        let comments = if skip_comments {
+            collect_comments(ctx)
+        } else {
+            Vec::new()
+        };
+        let comment_lines = lines.filled_by(&comments);
+
+        let mut excluded = FxHashSet::default();
+        for script in [&ast.instance, &ast.module].into_iter().flatten() {
+            let (first, last) = lines.range(script.span);
+            excluded.extend(first..=last);
+            let count = (first + 1..last)
+                .filter(|line| !is_blank(*line) && !comment_lines.contains(line))
+                .count();
+            report(ctx, "<script>", count, script_max, script.span);
+        }
+        if let Some(style) = &ast.css {
+            let (first, last) = lines.range(style.span);
+            excluded.extend(first..=last);
+            let comment_lines = if skip_comments {
+                css_comment_lines(&lines, first + 1, last)
+            } else {
+                FxHashSet::default()
+            };
+            let count = (first + 1..last)
+                .filter(|line| !is_blank(*line) && !comment_lines.contains(line))
+                .count();
+            report(ctx, "<style>", count, style_max, style.span);
+        }
+
+        let mut first_node: Option<Span> = None;
+        for node in &ast.html.nodes {
+            let span = node_span(node);
+            if is_svelte_options(node) {
+                let (first, last) = lines.range(span);
+                excluded.extend(first..=last);
+            } else {
+                first_node.get_or_insert(span);
             }
         }
-        if let Some(max) = template_limit {
-            let tc = extract_template_content(ctx.source, ctx);
-            let lc = count_template_lines(&tc, skip_blank, skip_comments);
-            if lc > max {
-                let ts = [&ctx.ast.instance, &ctx.ast.module]
-                    .iter()
-                    .filter_map(|s| s.as_ref())
-                    .map(|s| s.span.end)
-                    .max()
-                    .map(|e| e - 1)
-                    .unwrap_or(0);
-                ctx.diagnostic(
-                    format!("template block has too many lines ({lc}). Maximum allowed is {max}."),
-                    Span::new(ts, ts + 1),
-                );
-            }
-        }
-    }
-}
-
-fn extract_template_content(source: &str, ctx: &LintContext) -> String {
-    let mut regions = Vec::new();
-    for s in [&ctx.ast.instance, &ctx.ast.module]
-        .iter()
-        .filter_map(|s| s.as_ref())
-    {
-        regions.push((s.span.start as usize, s.span.end as usize));
-    }
-    if let Some(s) = &ctx.ast.css {
-        regions.push((s.span.start as usize, s.span.end as usize));
-    }
-    regions.sort_by_key(|&(s, _)| s);
-    let mut result = String::new();
-    let mut pos = 0;
-    for (start, end) in &regions {
-        if pos < *start {
-            result.push_str(&source[pos..*start]);
-        }
-        pos = *end;
-    }
-    if pos < source.len() {
-        result.push_str(&source[pos..]);
-    }
-    result
-}
-
-fn count_template_lines(content: &str, skip_blank: bool, skip_comments: bool) -> usize {
-    if !skip_blank && !skip_comments {
-        return content.matches('\n').count();
-    }
-    let kept = content
-        .split('\n')
-        .filter(|line| {
-            let l = line.trim();
-            !(skip_blank && l.is_empty())
-                && !(skip_comments && {
-                    let mut d = false;
-                    classify_line(l, &mut d) && !d
+        if let Some(span) = first_node {
+            let count = (0..lines.starts.len())
+                .filter(|line| {
+                    !excluded.contains(line) && !is_blank(*line) && !comment_lines.contains(line)
                 })
-        })
-        .count();
-    if kept <= 1 {
-        kept
-    } else {
-        kept - 1
+                .count();
+            report(ctx, "template", count, template_max, span);
+        }
     }
+}
+
+fn report(ctx: &mut LintContext<'_>, block: &str, count: usize, max: Option<usize>, span: Span) {
+    if let Some(max) = max.filter(|&max| count > max) {
+        ctx.diagnostic(
+            format!("{block} block has too many lines ({count}). Maximum allowed is {max}."),
+            span,
+        );
+    }
+}
+
+fn is_svelte_options(node: &TemplateNode<'_>) -> bool {
+    matches!(node, TemplateNode::Element(element)
+        if element.kind() == ElementKind::SvelteSpecial(SvelteSpecial::Options))
+}
+
+fn node_span(node: &TemplateNode<'_>) -> Span {
+    match node {
+        TemplateNode::Text(node) => node.span,
+        TemplateNode::Element(node) => node.span,
+        TemplateNode::MustacheTag(node) => node.span,
+        TemplateNode::RawMustacheTag(node) => node.span,
+        TemplateNode::DebugTag(node) => node.span,
+        TemplateNode::ConstTag(node) => node.span,
+        TemplateNode::DeclarationTag(node) => node.span,
+        TemplateNode::RenderTag(node) => node.span,
+        TemplateNode::Comment(node) => node.span,
+        TemplateNode::IfBlock(node) => node.span,
+        TemplateNode::EachBlock(node) => node.span,
+        TemplateNode::AwaitBlock(node) => node.span,
+        TemplateNode::KeyBlock(node) => node.span,
+        TemplateNode::SnippetBlock(node) => node.span,
+    }
+}
+
+/// Source lines, numbered from 0.
+struct Lines<'s> {
+    source: &'s str,
+    starts: Vec<usize>,
+}
+
+impl<'s> Lines<'s> {
+    fn new(source: &'s str) -> Self {
+        let starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        Self { source, starts }
+    }
+
+    fn text(&self, line: usize) -> &'s str {
+        let end = self
+            .starts
+            .get(line + 1)
+            .map_or(self.source.len(), |end| end - 1);
+        &self.source[self.starts[line]..end]
+    }
+
+    fn number(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&start| start <= offset) - 1
+    }
+
+    fn range(&self, span: Span) -> (usize, usize) {
+        (
+            self.number(span.start as usize),
+            self.number(span.end as usize),
+        )
+    }
+
+    /// Lines that hold nothing but one of `comments`.
+    fn filled_by(&self, comments: &[Span]) -> FxHashSet<usize> {
+        let mut filled = FxHashSet::default();
+        for comment in comments {
+            let (first, last) = self.range(*comment);
+            let before = &self.source[self.starts[first]..comment.start as usize];
+            let after =
+                &self.source[comment.end as usize..self.starts[last] + self.text(last).len()];
+            filled.extend((first..=last).filter(|&line| {
+                (line > first || before.trim().is_empty())
+                    && (line < last || after.trim().is_empty())
+            }));
+        }
+        filled
+    }
+}
+
+/// HTML comments and the JavaScript comments of scripts and template expressions.
+fn collect_comments(ctx: &LintContext<'_>) -> Vec<Span> {
+    let scripts = [
+        (ctx.instance_semantic, ctx.instance_content_offset),
+        (ctx.module_semantic, ctx.module_content_offset),
+    ];
+    let mut comments: Vec<Span> = scripts
+        .into_iter()
+        .filter_map(|(semantic, offset)| Some((semantic?, offset)))
+        .flat_map(|(semantic, offset)| {
+            let comments = semantic.comments().iter();
+            comments.map(move |comment| comment.span.move_right(offset))
+        })
+        .collect();
+    walk_template_nodes(&ctx.ast.html, &mut |node| {
+        let expression_span = match node {
+            TemplateNode::Comment(comment) => {
+                comments.push(comment.span);
+                return;
+            }
+            TemplateNode::Element(element) => {
+                for meta in &element.attribute_meta {
+                    let parts = meta.parts.iter().filter_map(|part| part.expression_span);
+                    for span in meta.expression_span.into_iter().chain(parts) {
+                        collect_expression_comments(ctx.source, span, &mut comments);
+                    }
+                }
+                return;
+            }
+            TemplateNode::MustacheTag(tag) => tag.expression_span,
+            TemplateNode::RawMustacheTag(tag) => tag.expression_span,
+            TemplateNode::RenderTag(tag) => tag.expression_span,
+            TemplateNode::IfBlock(block) => block.test_span,
+            TemplateNode::EachBlock(block) => block.expression_span,
+            TemplateNode::AwaitBlock(block) => block.expression_span,
+            TemplateNode::KeyBlock(block) => block.expression_span,
+            _ => return,
+        };
+        collect_expression_comments(ctx.source, expression_span, &mut comments);
+    });
+    comments
+}
+
+fn collect_expression_comments(source: &str, span: Span, comments: &mut Vec<Span>) {
+    let text = span.source_text(source);
+    let allocator = Allocator::default();
+    let parsed = parse_template_expression(text, &allocator);
+    let offset = "void (".len() as u32;
+    comments.extend(
+        parsed
+            .program
+            .comments
+            .iter()
+            .map(|comment| comment.span.move_left(offset).move_right(span.start)),
+    );
+}
+
+/// Lines from `first` up to `end` where a CSS comment is and no other token starts.
+fn css_comment_lines(lines: &Lines<'_>, first: usize, end: usize) -> FxHashSet<usize> {
+    let mut comment_lines = FxHashSet::default();
+    if first >= end {
+        return comment_lines;
+    }
+    let start = lines.starts[first];
+    // Upstream tokenizes SCSS as CSS here too, and ignores comments it can't tokenize.
+    let tokens = postcss::tokenize(&lines.source[start..lines.starts[end]], Syntax::Css);
+    let mut code_lines = FxHashSet::default();
+    for token in tokens.unwrap_or_default() {
+        let line = lines.number(start + token.start);
+        match token.kind {
+            TokenKind::Space => {}
+            TokenKind::Comment => {
+                comment_lines.extend(line..=lines.number(start + token.end - 1));
+            }
+            _ => {
+                code_lines.insert(line);
+            }
+        }
+    }
+    comment_lines.retain(|line| !code_lines.contains(line));
+    comment_lines
 }

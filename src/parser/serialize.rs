@@ -83,6 +83,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serializes_typescript_expressions() {
+        let source = "<script lang=\"ts\">let a;</script>{a!.b}{a as string}{/* note */ a!}";
+        let alloc = oxc::allocator::Allocator::default();
+        let parsed = crate::parser::parse(source, &alloc);
+        let actual = to_modern_json(&parsed.ast, source);
+        let nodes = &actual["fragment"]["nodes"];
+        assert_eq!(nodes[0]["expression"]["type"], "MemberExpression");
+        assert_eq!(
+            nodes[0]["expression"]["object"]["type"],
+            "TSNonNullExpression"
+        );
+        assert_eq!(nodes[1]["expression"]["type"], "TSAsExpression");
+        assert_eq!(
+            nodes[1]["expression"]["typeAnnotation"]["type"],
+            "TSStringKeyword"
+        );
+        assert_eq!(nodes[2]["expression"]["type"], "TSNonNullExpression");
+    }
+
+    #[test]
     fn top_level_script_braced_attribute_value_stays_static_text() {
         let source = "<script lang={ts}>\n</script>";
         let alloc = oxc::allocator::Allocator::default();
@@ -311,9 +331,12 @@ fn expression_to_estree(source: &str, expr_str: &str, expr_start: u32) -> Value 
     if has_comments && expr_start >= 7 {
         let wrapper = format!("void (\n{}\n)", expr_str);
         let alloc = Allocator::default();
-        let parse_result = Parser::new(&alloc, &wrapper, SourceType::mjs()).parse();
+        let mut parse_result = Parser::new(&alloc, &wrapper, SourceType::mjs()).parse();
+        if parse_result.diagnostics.has_errors() {
+            parse_result = Parser::new(&alloc, &wrapper, SourceType::ts()).parse();
+        }
 
-        if !parse_result.program.body.is_empty() && parse_result.errors.is_empty() {
+        if !parse_result.program.body.is_empty() && !parse_result.diagnostics.has_errors() {
             if let Some(oxc::ast::ast::Statement::ExpressionStatement(es)) =
                 parse_result.program.body.first()
             {
@@ -759,15 +782,32 @@ fn estree_expr(expr: &oxc::ast::ast::Expression<'_>, source: &str, offset: u32) 
                             "start": p_start,
                             "end": p_end,
                             "loc": loc_json(source, p_start, p_end),
-                            "method": p.method,
+                            "method": false,
                             "shorthand": p.shorthand,
-                            "computed": p.computed,
+                            "computed": p.key.is_computed(),
                             "key": key,
                             "value": value,
+                            "kind": "init"
+                        })
+                    }
+                    oxc::ast::ast::ObjectPropertyKind::MethodProperty(p) => {
+                        use oxc::ast::ast::ObjectMethodKind;
+                        let p_start = offset + p.span.start;
+                        let p_end = offset + p.span.end;
+                        json!({
+                            "type": "Property",
+                            "start": p_start,
+                            "end": p_end,
+                            "loc": loc_json(source, p_start, p_end),
+                            "method": p.kind == ObjectMethodKind::Method,
+                            "shorthand": false,
+                            "computed": p.key.is_computed(),
+                            "key": estree_property_key(&p.key, source, offset),
+                            "value": estree_function(&p.value, source, offset),
                             "kind": match p.kind {
-                                oxc::ast::ast::PropertyKind::Init => "init",
-                                oxc::ast::ast::PropertyKind::Get => "get",
-                                oxc::ast::ast::PropertyKind::Set => "set",
+                                ObjectMethodKind::Method => "init",
+                                ObjectMethodKind::Get => "get",
+                                ObjectMethodKind::Set => "set",
                             }
                         })
                     }
@@ -800,33 +840,25 @@ fn estree_expr(expr: &oxc::ast::ast::Expression<'_>, source: &str, offset: u32) 
                 .iter()
                 .map(|p| estree_binding_pattern(p, source, offset))
                 .collect();
-            let body = if arrow.expression {
-                let stmts = &arrow.body.statements;
-                if let Some(stmt) = stmts.first() {
-                    if let oxc::ast::ast::Statement::ExpressionStatement(es) = stmt {
-                        estree_expr(&es.expression, source, offset)
-                    } else {
-                        json!(null)
-                    }
-                } else {
-                    json!(null)
+            let body = match (arrow.get_expression(), arrow.get_function_body()) {
+                (Some(value), _) => estree_expr(value, source, offset),
+                (None, Some(body)) => {
+                    let body_start = offset + body.span.start;
+                    let body_end = offset + body.span.end;
+                    let stmts: Vec<Value> = body
+                        .statements
+                        .iter()
+                        .map(|s| serialize_statement_legacy(s, source, offset))
+                        .collect();
+                    json!({
+                        "type": "BlockStatement",
+                        "start": body_start,
+                        "end": body_end,
+                        "loc": loc_json(source, body_start, body_end),
+                        "body": stmts
+                    })
                 }
-            } else {
-                let body_start = offset + arrow.body.span.start;
-                let body_end = offset + arrow.body.span.end;
-                let stmts: Vec<Value> = arrow
-                    .body
-                    .statements
-                    .iter()
-                    .map(|s| serialize_statement_legacy(s, source, offset))
-                    .collect();
-                json!({
-                    "type": "BlockStatement",
-                    "start": body_start,
-                    "end": body_end,
-                    "loc": loc_json(source, body_start, body_end),
-                    "body": stmts
-                })
+                (None, None) => Value::Null,
             };
             json!({
                 "type": "ArrowFunctionExpression",
@@ -834,7 +866,7 @@ fn estree_expr(expr: &oxc::ast::ast::Expression<'_>, source: &str, offset: u32) 
                 "end": end,
                 "loc": loc_json(source, start, end),
                 "id": null,
-                "expression": arrow.expression,
+                "expression": arrow.is_expression(),
                 "generator": false,
                 "async": arrow.r#async,
                 "params": params,
@@ -999,41 +1031,31 @@ fn estree_expr(expr: &oxc::ast::ast::Expression<'_>, source: &str, offset: u32) 
                 "options": Value::Null
             })
         }
-        Expression::FunctionExpression(func) => {
-            let start = offset + func.span.start;
-            let end = offset + func.span.end;
-            let params: Vec<Value> = func
-                .params
-                .items
-                .iter()
-                .map(|p| estree_binding_pattern(p, source, offset))
-                .collect();
-            json!({
-                "type": "FunctionExpression",
-                "start": start,
-                "end": end,
-                "loc": loc_json(source, start, end),
-                "id": func.id.as_ref().map(|id| {
-                    json!({
-                        "type": "Identifier",
-                        "start": offset + id.span.start,
-                        "end": offset + id.span.end,
-                        "name": id.name.as_str()
-                    })
-                }),
-                "generator": func.generator,
-                "async": func.r#async,
-                "params": params,
-                "body": {
-                    "type": "BlockStatement",
-                    "start": offset + func.body.as_ref().map(|b| b.span.start).unwrap_or(0),
-                    "end": offset + func.body.as_ref().map(|b| b.span.end).unwrap_or(0),
-                    "body": func.body.as_ref().map(|b| {
-                        b.statements.iter().map(|s| serialize_statement_legacy(s, source, offset)).collect::<Vec<_>>()
-                    }).unwrap_or_default()
-                }
-            })
-        }
+        Expression::FunctionExpression(func) => estree_function(func, source, offset),
+        Expression::TSNonNullExpression(node) => estree_ts_wrapper(
+            "TSNonNullExpression",
+            node.span,
+            &node.expression,
+            None,
+            source,
+            offset,
+        ),
+        Expression::TSAsExpression(node) => estree_ts_wrapper(
+            "TSAsExpression",
+            node.span,
+            &node.expression,
+            Some(&node.type_annotation),
+            source,
+            offset,
+        ),
+        Expression::TSSatisfiesExpression(node) => estree_ts_wrapper(
+            "TSSatisfiesExpression",
+            node.span,
+            &node.expression,
+            Some(&node.type_annotation),
+            source,
+            offset,
+        ),
         // Fallback for unsupported expression types
         _ => {
             json!({
@@ -1042,6 +1064,86 @@ fn estree_expr(expr: &oxc::ast::ast::Expression<'_>, source: &str, offset: u32) 
             })
         }
     }
+}
+
+/// `value!`, `value as Type` or `value satisfies Type`.
+fn estree_ts_wrapper(
+    node_type: &str,
+    span: oxc::span::Span,
+    expression: &oxc::ast::ast::Expression<'_>,
+    type_annotation: Option<&oxc::ast::ast::TSType<'_>>,
+    source: &str,
+    offset: u32,
+) -> Value {
+    let start = offset + span.start;
+    let end = offset + span.end;
+    let mut node = json!({
+        "type": node_type,
+        "start": start,
+        "end": end,
+        "loc": loc_json(source, start, end),
+        "expression": estree_expr(expression, source, offset)
+    });
+    if let Some(type_annotation) = type_annotation {
+        node["typeAnnotation"] = serialize_ts_type(type_annotation, source, offset);
+    }
+    node
+}
+
+fn serialize_named_export(
+    span: oxc::span::Span,
+    declaration: Value,
+    source: &str,
+    offset: u32,
+) -> Value {
+    let start = offset + span.start;
+    let end = offset + span.end;
+    json!({
+        "type": "ExportNamedDeclaration",
+        "start": start,
+        "end": end,
+        "loc": loc_json(source, start, end),
+        "declaration": declaration,
+        "specifiers": [],
+        "source": null,
+        "attributes": []
+    })
+}
+
+fn estree_function(func: &oxc::ast::ast::Function<'_>, source: &str, offset: u32) -> Value {
+    let start = offset + func.span.start;
+    let end = offset + func.span.end;
+    let params: Vec<Value> = func
+        .params
+        .items
+        .iter()
+        .map(|p| estree_binding_pattern(p, source, offset))
+        .collect();
+    json!({
+        "type": "FunctionExpression",
+        "start": start,
+        "end": end,
+        "loc": loc_json(source, start, end),
+        "id": func.id.as_ref().map(|id| {
+            json!({
+                "type": "Identifier",
+                "start": offset + id.span.start,
+                "end": offset + id.span.end,
+                "name": id.name.as_str()
+            })
+        }),
+        "generator": func.generator,
+        "async": func.r#async,
+        "params": params,
+        "body": {
+            "type": "BlockStatement",
+            "start": offset + func.body.as_ref().map(|b| b.span.start).unwrap_or(0),
+            "end": offset + func.body.as_ref().map(|b| b.span.end).unwrap_or(0),
+            "body": func.body.as_ref().map(|b| {
+                b.statements.iter().map(|s| serialize_statement_legacy(s, source, offset)).collect::<Vec<_>>()
+            }).unwrap_or_default()
+        }
+    })
 }
 
 fn estree_expr_from_callee(
@@ -1065,7 +1167,8 @@ fn estree_property_key(key: &oxc::ast::ast::PropertyKey<'_>, source: &str, offse
                 "name": ident.name.as_str()
             })
         }
-        oxc::ast::ast::PropertyKey::StringLiteral(lit) => {
+        oxc::ast::ast::PropertyKey::StaticStringLiteral(lit)
+        | oxc::ast::ast::PropertyKey::StringLiteral(lit) => {
             let start = offset + lit.span.start;
             let end = offset + lit.span.end;
             json!({
@@ -1077,7 +1180,8 @@ fn estree_property_key(key: &oxc::ast::ast::PropertyKey<'_>, source: &str, offse
                 "raw": &source[start as usize..end as usize]
             })
         }
-        oxc::ast::ast::PropertyKey::NumericLiteral(lit) => {
+        oxc::ast::ast::PropertyKey::StaticNumericLiteral(lit)
+        | oxc::ast::ast::PropertyKey::NumericLiteral(lit) => {
             let start = offset + lit.span.start;
             let end = offset + lit.span.end;
             json!({
@@ -1327,7 +1431,7 @@ fn estree_binding_pat(pat: &oxc::ast::ast::BindingPattern<'_>, source: &str, off
                         "loc": loc_json(source, p_start, p_end),
                         "method": false,
                         "shorthand": p.shorthand,
-                        "computed": p.computed,
+                        "computed": p.key.is_computed(),
                         "key": key,
                         "value": value,
                         "kind": "init"
@@ -1348,7 +1452,7 @@ fn estree_binding_pat(pat: &oxc::ast::ast::BindingPattern<'_>, source: &str, off
             let mut elements: Vec<Value> = arr
                 .elements
                 .iter()
-                .map(|el| match el {
+                .map(|el| match el.as_binding_pattern() {
                     Some(pat) => estree_binding_pat(pat, source, offset),
                     None => Value::Null,
                 })
@@ -1536,6 +1640,7 @@ fn node_span_start(node: &TemplateNode) -> u32 {
         TemplateNode::RawMustacheTag(r) => r.span.start,
         TemplateNode::DebugTag(d) => d.span.start,
         TemplateNode::ConstTag(c) => c.span.start,
+        TemplateNode::DeclarationTag(d) => d.span.start,
         TemplateNode::RenderTag(r) => r.span.start,
     }
 }
@@ -1555,6 +1660,7 @@ fn node_span_end(node: &TemplateNode) -> u32 {
         TemplateNode::RawMustacheTag(r) => r.span.end,
         TemplateNode::DebugTag(d) => d.span.end,
         TemplateNode::ConstTag(c) => c.span.end,
+        TemplateNode::DeclarationTag(d) => d.span.end,
         TemplateNode::RenderTag(r) => r.span.end,
     }
 }
@@ -2990,6 +3096,14 @@ fn serialize_node_modern_ctx(
                 "declaration": serialize_const_declaration_modern(c, source)
             })
         }
+        TemplateNode::DeclarationTag(d) => {
+            json!({
+                "type": "DeclarationTag",
+                "start": d.span.start,
+                "end": d.span.end,
+                "declaration": serialize_declaration_tag(d, source)
+            })
+        }
     }
 }
 
@@ -3506,7 +3620,7 @@ fn serialize_statement_legacy(
                             let imported_name = match &s.imported {
                                 oxc::ast::ast::ModuleExportName::IdentifierName(id) => id.name.as_str(),
                                 oxc::ast::ast::ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                                oxc::ast::ast::ModuleExportName::StringLiteral(s) => s.value.as_str(),
+                                oxc::ast::ast::ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default(),
                             };
                             json!({
                                 "type": "ImportSpecifier",
@@ -3585,23 +3699,16 @@ fn serialize_statement_legacy(
                 "attributes": []
             })
         }
+        Statement::ExportDeclaration(exp) => {
+            let declaration =
+                serialize_statement_legacy_from_decl(&exp.declaration, source, offset);
+            serialize_named_export(exp.span, declaration, source, offset)
+        }
         Statement::ExportNamedDeclaration(exp) => {
-            let start = offset + exp.span.start;
-            let end = offset + exp.span.end;
-            let declaration = exp
-                .declaration
-                .as_ref()
-                .map(|d| serialize_statement_legacy_from_decl(d, source, offset));
-            json!({
-                "type": "ExportNamedDeclaration",
-                "start": start,
-                "end": end,
-                "loc": loc_json(source, start, end),
-                "declaration": declaration,
-                "specifiers": [],
-                "source": null,
-                "attributes": []
-            })
+            serialize_named_export(exp.span, Value::Null, source, offset)
+        }
+        Statement::ExportFromDeclaration(exp) => {
+            serialize_named_export(exp.span, Value::Null, source, offset)
         }
         Statement::ReturnStatement(ret) => {
             let start = offset + ret.span.start;
@@ -3951,7 +4058,7 @@ fn serialize_node_legacy_ctx(node: &TemplateNode, source: &str, in_svelte_head: 
                 .children
                 .iter()
                 .map(|n| {
-                    if el.name.eq_ignore_ascii_case("style") {
+                    if el.name == "style" {
                         if let TemplateNode::Text(text) = n {
                             return serialize_text_legacy(text, false);
                         }
@@ -4100,6 +4207,14 @@ fn serialize_node_legacy_ctx(node: &TemplateNode, source: &str, in_svelte_head: 
                 "start": c.span.start,
                 "end": c.span.end,
                 "expression": serialize_const_expression_legacy(c, source)
+            })
+        }
+        TemplateNode::DeclarationTag(d) => {
+            json!({
+                "type": "DeclarationTag",
+                "start": d.span.start,
+                "end": d.span.end,
+                "declaration": serialize_declaration_tag(d, source)
             })
         }
         TemplateNode::RenderTag(r) => {
@@ -4583,6 +4698,22 @@ fn serialize_const_declaration_modern(const_tag: &ConstTag, source: &str) -> Val
     }
 
     declaration
+}
+
+fn serialize_declaration_tag(tag: &DeclarationTag, source: &str) -> Value {
+    use oxc::allocator::Allocator;
+    use oxc::parser::Parser;
+    use oxc::span::SourceType;
+
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &tag.declaration, SourceType::ts()).parse();
+    parsed
+        .program
+        .body
+        .first()
+        .map_or(Value::Null, |statement| {
+            serialize_statement_legacy(statement, source, tag.declaration_span.start)
+        })
 }
 
 fn serialize_const_expression_legacy(const_tag: &ConstTag, source: &str) -> Value {

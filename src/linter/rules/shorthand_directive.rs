@@ -1,9 +1,9 @@
 //! `svelte/shorthand-directive` — enforce use of shorthand syntax for directives.
 //! 🔧 Fixable
 
+use super::attribute_parts::{merge_edits, sole_expression};
 use crate::ast::{Attribute, AttributeValue, DirectiveKind, TemplateNode};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
-use oxc::ast::ast::Expression;
 use oxc::span::Span;
 
 pub struct ShorthandDirective;
@@ -17,16 +17,9 @@ impl Rule for ShorthandDirective {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let prefer_never = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.get("prefer"))
-            .and_then(|v| v.as_str())
-            == Some("never");
+    fn run(&self, ctx: &mut LintContext) {
+        let options = ctx.config.options.as_ref();
+        let prefer_never = options.and_then(|v| v.pointer("/0/prefer")?.as_str()) == Some("never");
 
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             let TemplateNode::Element(el) = node else {
@@ -34,7 +27,8 @@ impl Rule for ShorthandDirective {
             };
             for (idx, attr) in el.attributes.iter().enumerate() {
                 let Attribute::Directive {
-                    kind,
+                    kind:
+                        DirectiveKind::Binding | DirectiveKind::Class | DirectiveKind::StyleDirective,
                     name,
                     value,
                     span,
@@ -43,60 +37,46 @@ impl Rule for ShorthandDirective {
                 else {
                     continue;
                 };
-                if !matches!(
-                    kind,
-                    DirectiveKind::Binding | DirectiveKind::Class | DirectiveKind::StyleDirective
-                ) {
+                let meta = &el.attribute_meta[idx];
+                if prefer_never {
+                    let Some(subject) = meta
+                        .directive_subject_span
+                        .filter(|_| matches!(value, AttributeValue::True))
+                    else {
+                        continue;
+                    };
+                    ctx.diagnostic_with_fix(
+                        "Expected regular directive syntax.",
+                        *span,
+                        Fix {
+                            span: Span::empty(subject.end),
+                            replacement: format!("={{{name}}}"),
+                        },
+                    );
                     continue;
                 }
-                let region = &ctx.source[span.start as usize..span.end as usize];
-                if prefer_never {
-                    if !region.contains('=') {
-                        let insert_at = el
-                            .attribute_meta
-                            .get(idx)
-                            .and_then(|m| m.directive_subject_span)
-                            .unwrap_or_else(|| Span::new(span.end, span.end))
-                            .end;
-                        ctx.diagnostic_with_fix(
-                            "Expected regular directive syntax.",
-                            *span,
-                            Fix {
-                                span: Span::new(insert_at, insert_at),
-                                replacement: format!("={{{name}}}"),
-                            },
-                        );
-                    }
-                } else if let Some(eq) = region.find('=') {
-                    let expression = el.attribute_meta.get(idx).and_then(|m| m.expression_ast);
-                    let raw = match value {
-                        AttributeValue::Expression(expr) => expr.as_str(),
-                        _ => continue,
-                    };
-                    if expression_is_identifier(expression, raw, name) {
-                        let fix_start = span.start + eq as u32;
-                        ctx.diagnostic_with_fix(
-                            "Expected shorthand directive.",
-                            *span,
-                            Fix {
-                                span: Span::new(fix_start, span.end),
-                                replacement: String::new(),
-                            },
-                        );
-                    }
-                }
+                let is_same_name = sole_expression(ctx.source, el, idx)
+                    .and_then(|expression| expression.identifier_name())
+                    .is_some_and(|variable| variable == name);
+                let Some((equals, value_span)) = meta
+                    .equals_span
+                    .zip(meta.value_full_span)
+                    .filter(|_| is_same_name)
+                else {
+                    continue;
+                };
+                // `equals_span` includes the whitespace around the sign, which stays.
+                let leading = equals.source_text(ctx.source).find('=').unwrap_or(0) as u32;
+                let sign = Span::sized(equals.start + leading, 1);
+                ctx.diagnostic_with_fix(
+                    "Expected shorthand directive.",
+                    *span,
+                    merge_edits(
+                        ctx.source,
+                        vec![(sign, String::new()), (value_span, String::new())],
+                    ),
+                );
             }
         });
     }
-}
-
-fn expression_identifier_name<'a>(expr: Option<&'a Expression<'a>>) -> Option<&'a str> {
-    match expr {
-        Some(Expression::Identifier(id)) => Some(id.name.as_str()),
-        _ => None,
-    }
-}
-
-fn expression_is_identifier(expr: Option<&Expression>, raw: &str, expected: &str) -> bool {
-    expression_identifier_name(expr).map_or_else(|| raw.trim() == expected, |name| name == expected)
 }

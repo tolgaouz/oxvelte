@@ -1,88 +1,15 @@
 //! `svelte/block-lang` — enforce or disallow specific `lang` attributes on script/style blocks.
-//! 💡
+//!
+//! Upstream only offers suggestions for this rule, no autofix.
 
-use crate::linter::{Fix, LintContext, Rule};
+use crate::linter::{LintContext, Rule};
 use oxc::span::Span;
+use serde_json::Value;
 
 pub struct BlockLang;
 
-fn pretty_print_langs(allowed: &[Option<String>]) -> String {
-    let has_null = allowed.iter().any(|a| a.is_none());
-    let named: Vec<&str> = allowed.iter().filter_map(|a| a.as_deref()).collect();
-
-    match (has_null, named.len()) {
-        (true, 0) => "omitted".to_string(),
-        (true, 1) => format!("either omitted or \"{}\"", named[0]),
-        (true, _) => {
-            let quoted: Vec<String> = named.iter().map(|s| format!("\"{}\"", s)).collect();
-            format!("either omitted or one of {}", quoted.join(", "))
-        }
-        (false, 1) => format!("\"{}\"", named[0]),
-        (false, 2) => format!("\"{}\" or \"{}\"", named[0], named[1]),
-        (false, _) => {
-            let quoted: Vec<String> = named.iter().map(|s| format!("\"{}\"", s)).collect();
-            format!("one of {}", quoted.join(", "))
-        }
-    }
-}
-
-fn parse_langs(opts: Option<&serde_json::Value>, key: &str) -> Option<Vec<Option<String>>> {
-    opts.and_then(|o| o.get(key)).and_then(|v| {
-        if let Some(arr) = v.as_array() {
-            Some(arr.iter().map(|v| v.as_str().map(String::from)).collect())
-        } else {
-            v.as_str().map(|s| vec![Some(s.to_string())])
-        }
-    })
-}
-
-fn check_block_lang(
-    tag: &str,
-    span: Span,
-    block_lang: Option<&str>,
-    allowed: &[Option<String>],
-    source: &str,
-    ctx: &mut LintContext<'_>,
-) {
-    let lang = block_lang.map(|l| l.to_lowercase());
-    let lang_ref = lang.as_deref();
-    let allowed_lower: Vec<Option<String>> = allowed
-        .iter()
-        .map(|a| a.as_deref().map(|s| s.to_lowercase()))
-        .collect();
-    if allowed_lower.iter().any(|a| a.as_deref() == lang_ref) {
-        return;
-    }
-
-    let msg = format!(
-        "The lang attribute of the <{}> block should be {}.",
-        tag,
-        pretty_print_langs(allowed)
-    );
-    let src = &source[span.start as usize..span.end as usize];
-    let replacement = match (allowed.iter().find_map(|a| a.as_deref()), block_lang) {
-        (Some(target), Some(l)) => src.replacen(
-            &format!("lang=\"{}\"", l),
-            &format!("lang=\"{}\"", target),
-            1,
-        ),
-        (Some(target), None) => src.replacen(
-            &format!("<{}", tag),
-            &format!("<{} lang=\"{}\"", tag, target),
-            1,
-        ),
-        (None, Some(l)) => {
-            let with_space = format!(" lang=\"{}\"", l);
-            if src.contains(&with_space) {
-                src.replacen(&with_space, "", 1)
-            } else {
-                src.replacen(&format!("lang=\"{}\"", l), "", 1)
-            }
-        }
-        (None, None) => src.to_string(),
-    };
-    ctx.diagnostic_with_fix(msg, span, Fix { span, replacement });
-}
+/// An allowed `lang` value. `None` means the attribute is omitted.
+type Lang = Option<String>;
 
 impl Rule for BlockLang {
     fn name(&self) -> &'static str {
@@ -90,75 +17,92 @@ impl Rule for BlockLang {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
+        let options = ctx
             .config
             .options
             .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
+            .and_then(|options| options.get(0));
+        let option = |key: &str| options.and_then(|options| options.get(key));
+        let is_enabled = |key: &str| option(key).and_then(Value::as_bool).unwrap_or(false);
+        let script_langs = allowed_langs(option("script"));
+        let style_langs = allowed_langs(option("style"));
+        let enforce_script = is_enabled("enforceScriptPresent");
+        let enforce_style = is_enabled("enforceStylePresent");
 
-        let script_langs = parse_langs(opts, "script");
-        let style_langs = parse_langs(opts, "style");
-        let enforce_script = opts
-            .and_then(|o| o.get("enforceScriptPresent"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let enforce_style = opts
-            .and_then(|o| o.get("enforceStylePresent"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let ast = ctx.ast;
+        let mut scripts: Vec<(Span, Option<&str>)> = [&ast.instance, &ast.module]
+            .into_iter()
+            .flatten()
+            .map(|script| (script.span, script.lang.as_deref()))
+            .collect();
+        scripts.sort_by_key(|(span, _)| span.start);
+        let styles: Vec<(Span, Option<&str>)> = ast
+            .css
+            .iter()
+            .map(|style| (style.span, style.lang.as_deref()))
+            .collect();
 
-        if enforce_script && ctx.ast.instance.is_none() && ctx.ast.module.is_none() {
-            let desc = script_langs
-                .as_ref()
-                .map_or("omitted".to_string(), |a| pretty_print_langs(a));
+        check_blocks(ctx, "script", &scripts, &script_langs, enforce_script);
+        check_blocks(ctx, "style", &styles, &style_langs, enforce_style);
+    }
+}
+
+fn check_blocks(
+    ctx: &mut LintContext<'_>,
+    tag: &str,
+    blocks: &[(Span, Option<&str>)],
+    allowed: &[Lang],
+    enforce_present: bool,
+) {
+    let expected = describe_langs(allowed);
+    if blocks.is_empty() && enforce_present {
+        ctx.diagnostic(
+            format!(
+                "The <{tag}> block should be present and its lang attribute should be {expected}."
+            ),
+            second_character(ctx.source),
+        );
+    }
+    for (span, lang) in blocks {
+        if !allowed.contains(&lang.map(str::to_lowercase)) {
             ctx.diagnostic(
-                format!(
-                    "The <script> block should be present and its lang attribute should be {}.",
-                    desc
-                ),
-                Span::new(0, 0),
+                format!("The lang attribute of the <{tag}> block should be {expected}."),
+                *span,
             );
-        }
-        if let Some(allowed) = &script_langs {
-            for script in [&ctx.ast.instance, &ctx.ast.module]
-                .iter()
-                .filter_map(|s| s.as_ref())
-            {
-                check_block_lang(
-                    "script",
-                    script.span,
-                    script.lang.as_deref(),
-                    allowed,
-                    ctx.source,
-                    ctx,
-                );
-            }
-        }
-
-        if enforce_style && ctx.ast.css.is_none() {
-            let desc = style_langs
-                .as_ref()
-                .map_or("omitted".to_string(), |a| pretty_print_langs(a));
-            ctx.diagnostic(
-                format!(
-                    "The <style> block should be present and its lang attribute should be {}.",
-                    desc
-                ),
-                Span::new(0, 0),
-            );
-        }
-        if let Some(allowed) = &style_langs {
-            if let Some(style) = &ctx.ast.css {
-                check_block_lang(
-                    "style",
-                    style.span,
-                    style.lang.as_deref(),
-                    allowed,
-                    ctx.source,
-                    ctx,
-                );
-            }
         }
     }
+}
+
+fn allowed_langs(option: Option<&Value>) -> Vec<Lang> {
+    let lang = |value: &Value| value.as_str().map(str::to_string);
+    match option {
+        Some(Value::Array(langs)) => langs.iter().map(lang).collect(),
+        Some(value) => vec![lang(value)],
+        None => vec![None],
+    }
+}
+
+fn describe_langs(allowed: &[Lang]) -> String {
+    let named: Vec<String> = allowed
+        .iter()
+        .flatten()
+        .map(|lang| format!("\"{lang}\""))
+        .collect();
+    let langs = match named.as_slice() {
+        [] => return "omitted".to_string(),
+        [lang] => lang.clone(),
+        langs => format!("one of {}", langs.join(", ")),
+    };
+    if allowed.contains(&None) {
+        format!("either omitted or {langs}")
+    } else {
+        langs
+    }
+}
+
+/// Where ESLint puts reports about the whole file that use `{ line: 1, column: 1 }`.
+/// Its columns start at 0, so that is the second character.
+pub(super) fn second_character(source: &str) -> Span {
+    let first = source.chars().next().filter(|&c| c != '\n');
+    Span::empty(first.map_or(0, |c| c.len_utf8() as u32))
 }

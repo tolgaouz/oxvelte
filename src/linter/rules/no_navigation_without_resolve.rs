@@ -1,18 +1,25 @@
-//! `svelte/no-navigation-without-resolve` — disallow SvelteKit navigation calls
-//! (`goto`, `pushState`, etc.) without using `$app/paths` `resolveRoute`.
+//! `svelte/no-navigation-without-resolve` — disallow internal navigation (links,
+//! `goto()`, `pushState()`, `replaceState()`) without a `resolve()`.
 //! ⭐ Recommended
 
-use crate::ast::{Attribute, AttributeValue, TemplateNode};
+use super::reference_tracker::{property_name, Trace};
+use super::resolved_pathname::{is_resolved_pathname, is_resolved_pathname_variable};
+use super::static_value::{static_value, StaticValue};
+use super::sveltekit::{
+    contains_absolute_url, is_absolute_url, is_empty_string, navigation_calls, option_flag,
+    path_references, uses_kit,
+};
+use crate::ast::{Attribute, AttributeValue, AttributeValuePart, Element, TemplateNode};
+use crate::linter::component_program::{value_start, ComponentProgram, ValueStart};
 use crate::linter::{walk_template_nodes, LintContext, Rule};
-use oxc::allocator::Allocator;
-use oxc::ast::ast::{Expression, ImportDeclarationSpecifier, ModuleExportName, Statement};
-use oxc::ast::AstKind;
-use oxc::parser::Parser;
-use oxc::semantic::Semantic;
-use oxc::span::{GetSpan, SourceType, Span};
+use oxc::ast::ast::{
+    ArrayExpression, ArrayExpressionElement, BindingPattern, Expression, IdentifierReference,
+    ObjectExpression, ObjectPropertyKind,
+};
+use oxc::semantic::SymbolId;
+use oxc::span::{GetSpan, Span};
+use oxc::syntax::operator::BinaryOperator;
 use rustc_hash::FxHashSet;
-
-const NAV_FUNCTIONS: &[&str] = &["goto", "pushState", "replaceState"];
 
 pub struct NoNavigationWithoutResolve;
 
@@ -30,474 +37,481 @@ impl Rule for NoNavigationWithoutResolve {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let opts = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first());
-        let get_bool = |key: &str| {
-            opts.and_then(|v| v.get(key))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+        let check_links = !option_flag(ctx, "ignoreLinks");
+        if !uses_kit(ctx, 1..=3) {
+            return;
+        }
+        let Some(program) = ctx.component_program() else {
+            return;
         };
-        let ignore_goto = get_bool("ignoreGoto");
-        let ignore_push_state = get_bool("ignorePushState");
-        let ignore_replace_state = get_bool("ignoreReplaceState");
-        let ignore_links = get_bool("ignoreLinks");
+        let mut checker = Checker {
+            program: &program,
+            resolve_references: path_references(&program, |name| {
+                matches!(name, "resolve" | "asset").then_some(Trace::Read)
+            }),
+            visited: FxHashSet::default(),
+            allowed: Allowed::default(),
+        };
 
-        // Resolve import locals.
-        let mut nav_locals: Vec<(String, &'static str)> = Vec::new(); // (local-callable, original)
-        let mut resolve_locals: Vec<String> = Vec::new();
-        let mut has_sveltekit_paths = false;
-        let mut has_any_imports = false;
-
-        if let Some(sem) = ctx.instance_semantic {
-            for stmt in &sem.nodes().program().body {
-                let Statement::ImportDeclaration(imp) = stmt else {
-                    continue;
-                };
-                has_any_imports = true;
-                let src = imp.source.value.as_str();
-                let is_nav_mod = src == "$app/navigation";
-                let is_paths_mod = src == "$app/paths";
-                if is_paths_mod {
-                    has_sveltekit_paths = true;
-                }
-                let Some(specifiers) = &imp.specifiers else {
-                    continue;
-                };
-                for spec in specifiers {
-                    match spec {
-                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                            let imported = match &s.imported {
-                                ModuleExportName::IdentifierName(n) => n.name.as_str(),
-                                ModuleExportName::IdentifierReference(n) => n.name.as_str(),
-                                ModuleExportName::StringLiteral(l) => l.value.as_str(),
-                            };
-                            if is_nav_mod {
-                                if let Some(nav) = NAV_FUNCTIONS.iter().find(|f| **f == imported) {
-                                    if !is_nav_ignored(
-                                        nav,
-                                        ignore_goto,
-                                        ignore_push_state,
-                                        ignore_replace_state,
-                                    ) {
-                                        nav_locals.push((s.local.name.to_string(), nav));
-                                    }
-                                }
-                            }
-                            if is_paths_mod && matches!(imported, "resolve" | "asset") {
-                                resolve_locals.push(s.local.name.to_string());
-                            }
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                            if is_nav_mod {
-                                for nav in NAV_FUNCTIONS {
-                                    if is_nav_ignored(
-                                        nav,
-                                        ignore_goto,
-                                        ignore_push_state,
-                                        ignore_replace_state,
-                                    ) {
-                                        continue;
-                                    }
-                                    nav_locals.push((format!("{}.{}", s.local.name, nav), nav));
-                                }
-                            }
-                            if is_paths_mod {
-                                resolve_locals.push(format!("{}.resolve", s.local.name));
-                                resolve_locals.push(format!("{}.asset", s.local.name));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+        for navigation in navigation_calls(&program) {
+            let ignore_option = match navigation.name.as_str() {
+                "goto" => "ignoreGoto",
+                "pushState" => "ignorePushState",
+                _ => "ignoreReplaceState",
+            };
+            if option_flag(ctx, ignore_option) {
+                continue;
+            }
+            let allowed = Allowed {
+                empty: navigation.name != "goto",
+                ..Allowed::default()
+            };
+            let Some(url) = navigation.call.arguments.first() else {
+                continue;
+            };
+            if url
+                .as_expression()
+                .is_some_and(|url| checker.check(url, allowed))
+            {
+                continue;
+            }
+            if let Some(span) = program.source_span(url.span()) {
+                ctx.diagnostic(
+                    format!("Unexpected {}() call without resolve().", navigation.name),
+                    span,
+                );
             }
         }
 
-        // Walk script nav calls.
-        if !nav_locals.is_empty() {
-            if let Some(sem) = ctx.instance_semantic {
-                let content_offset = ctx.instance_content_offset;
-                for node in sem.nodes().iter() {
-                    let AstKind::CallExpression(ce) = node.kind() else {
-                        continue;
-                    };
-                    let Some(callee_text) = callee_static_name(&ce.callee) else {
-                        continue;
-                    };
-                    let Some((_, orig_name)) = nav_locals.iter().find(|(l, _)| l == &callee_text)
-                    else {
-                        continue;
-                    };
-                    let Some(first_arg) = ce.arguments.first().and_then(|a| a.as_expression())
-                    else {
-                        continue;
-                    };
-
-                    let safe =
-                        is_safe_nav_arg(first_arg, &resolve_locals, sem, &mut FxHashSet::default());
-                    if !safe {
-                        let callee_span = ce.callee.span();
-                        let s = content_offset + callee_span.start;
-                        let e = content_offset + callee_span.end + 1;
-                        ctx.diagnostic(
-                            format!("Unexpected {}() call without resolve().", orig_name),
-                            Span::new(s, e),
-                        );
-                    }
-                }
-            }
-        }
-
-        if ignore_links {
-            return;
-        }
-
-        // Template anchor href checks.
-        // Skip entirely for non-SvelteKit files (fast bail).
-        if has_any_imports && !has_sveltekit_paths && nav_locals.is_empty() {
-            // No `$app/*` imports at all — definitely not a SvelteKit routing context.
-            return;
-        }
-
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
-            if let TemplateNode::Element(el) = node {
-                if el.name != "a" {
+        if check_links {
+            walk_template_nodes(&ctx.ast.html, &mut |node| {
+                let TemplateNode::Element(element) = node else {
+                    return;
+                };
+                if element.name != "a" || has_rel_external(&program, element) {
                     return;
                 }
-                // `rel="external"` opts-out. For expression values, parse and
-                // look for a literal "external" anywhere in the expression.
-                let has_external = el.attributes.iter().any(|a| matches!(
-                    a,
-                    Attribute::NormalAttribute { name, value, .. } if name == "rel" && match value {
-                        AttributeValue::Static(v) => v.split_ascii_whitespace().any(|t| t == "external"),
-                        AttributeValue::Expression(e) => expr_contains_literal(e, "external", ctx.instance_semantic),
-                        _ => false,
-                    }
-                ));
-                if has_external {
-                    return;
-                }
-
-                for attr in &el.attributes {
-                    let Attribute::NormalAttribute {
-                        name, value, span, ..
-                    } = attr
-                    else {
+                for (index, attribute) in element.attributes.iter().enumerate() {
+                    let Attribute::NormalAttribute { name, span, .. } = attribute else {
                         continue;
                     };
-                    if name != "href" {
-                        continue;
-                    }
-
-                    let ok = match value {
-                        AttributeValue::Static(v) => is_exempt_href(v),
-                        AttributeValue::Expression(expr_text) => {
-                            is_safe_template_expr(expr_text, &resolve_locals, ctx.instance_semantic)
-                        }
-                        AttributeValue::True => true,
-                        AttributeValue::Concat(_) => true,
-                    };
-                    if !ok {
+                    if name.trim() == "href" && !checker.check_link(element, index) {
                         ctx.diagnostic("Unexpected href link without resolve().", *span);
                     }
                 }
-            }
-        });
-    }
-}
-
-fn is_nav_ignored(
-    name: &str,
-    ignore_goto: bool,
-    ignore_push_state: bool,
-    ignore_replace_state: bool,
-) -> bool {
-    match name {
-        "goto" => ignore_goto,
-        "pushState" => ignore_push_state,
-        "replaceState" => ignore_replace_state,
-        _ => false,
-    }
-}
-
-fn is_exempt_href(s: &str) -> bool {
-    s.is_empty()
-        || s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("mailto:")
-        || s.starts_with("tel:")
-        || s.starts_with("//")
-        || s.starts_with('#')
-}
-
-/// Compute the longest static string that `expr` is guaranteed to start with,
-/// folding `+` concatenation and template-literal quasis. Returns `None` for
-/// dynamic expressions whose leading bytes aren't statically known.
-fn static_string_prefix(expr: &Expression<'_>) -> Option<String> {
-    match expr {
-        Expression::StringLiteral(l) => Some(l.value.to_string()),
-        Expression::TemplateLiteral(t) => {
-            let first = t.quasis.first()?;
-            Some(
-                first
-                    .value
-                    .cooked
-                    .as_deref()
-                    .unwrap_or(first.value.raw.as_str())
-                    .to_string(),
-            )
+            });
         }
-        Expression::BinaryExpression(b) => {
-            let left = static_string_prefix(&b.left)?;
-            // If left is a complete static string (no dynamic tail), try to
-            // extend with right; otherwise left's prefix is already the answer.
-            if matches!(&b.left, Expression::StringLiteral(_)) {
-                if let Some(right) = static_string_prefix(&b.right) {
-                    return Some(format!("{}{}", left, right));
-                }
-            }
-            Some(left)
-        }
-        _ => None,
     }
 }
 
-/// Parse `expr_text` and return true if any string literal (plain or template
-/// quasi) in the expression contains `needle` as a whitespace-separated token.
-/// Resolves identifier references to their `const`/`let` initializers via the
-/// instance `semantic` when available.
-fn expr_contains_literal<'a>(
-    expr_text: &str,
-    needle: &str,
-    instance_sem: Option<&'a Semantic<'a>>,
-) -> bool {
-    let alloc = Allocator::default();
-    let Ok(expr) = Parser::new(&alloc, expr_text, SourceType::mjs()).parse_expression() else {
+/// Whether `rel` is known to contain the token `external`.
+fn has_rel_external(program: &ComponentProgram<'_>, element: &Element<'_>) -> bool {
+    let rel = element.attributes.iter().zip(&element.attribute_meta).find(
+        |(attribute, _)| matches!(attribute, Attribute::NormalAttribute { name, .. } if name.trim() == "rel"),
+    );
+    let Some((Attribute::NormalAttribute { value, .. }, meta)) = rel else {
         return false;
     };
-    fn token_match(s: &str, needle: &str) -> bool {
-        s.split_ascii_whitespace().any(|t| t == needle)
+    let text_at = |span: Option<Span>| {
+        span.and_then(|span| program.expression_at(span))
+            .map_or(UNKNOWN_TEXT.to_string(), |expression| {
+                known_text(program, expression)
+            })
+    };
+    let value = match value {
+        AttributeValue::True => return false,
+        AttributeValue::Static(value) => value.clone(),
+        AttributeValue::Expression(_) => text_at(meta.expression_span),
+        AttributeValue::Concat(parts) => parts
+            .iter()
+            .zip(&meta.parts)
+            .map(|(part, meta)| match part {
+                AttributeValuePart::Static(value) => value.clone(),
+                AttributeValuePart::Expression(_) => text_at(meta.expression_span),
+            })
+            .collect(),
+    };
+    value.split_whitespace().any(|token| token == "external")
+}
+
+/// Stands for text we can't know. It could extend a neighboring token, so it must
+/// not look like a token boundary.
+const UNKNOWN_TEXT: &str = "\0";
+
+fn known_text(program: &ComponentProgram<'_>, expression: &Expression<'_>) -> String {
+    if let Some(StaticValue::String(value)) = static_value(expression, Some(&program.semantic)) {
+        return value;
     }
-    fn walk<'a>(
-        expr: &Expression<'_>,
-        needle: &str,
-        sem: Option<&'a Semantic<'a>>,
-        seen: &mut FxHashSet<String>,
-    ) -> bool {
-        match expr {
-            Expression::StringLiteral(l) => token_match(l.value.as_str(), needle),
-            Expression::TemplateLiteral(t) => t.quasis.iter().any(|q| {
-                token_match(
-                    q.value.cooked.as_deref().unwrap_or(q.value.raw.as_str()),
-                    needle,
-                )
-            }),
-            Expression::BinaryExpression(b) => {
-                walk(&b.left, needle, sem, seen) || walk(&b.right, needle, sem, seen)
+    let Expression::TemplateLiteral(template) = expression else {
+        return UNKNOWN_TEXT.to_string();
+    };
+    let mut text = String::new();
+    for (index, quasi) in template.quasis.iter().enumerate() {
+        let cooked = quasi.value.cooked.and_then(|text| text.as_str());
+        text.push_str(cooked.unwrap_or(&quasi.value.raw));
+        if let Some(embedded) = template.expressions.get(index) {
+            text.push_str(&known_text(program, embedded));
+        }
+    }
+    text
+}
+
+/// URLs that are fine without `resolve()`.
+#[derive(Clone, Copy, Default)]
+struct Allowed {
+    absolute: bool,
+    empty: bool,
+    fragment: bool,
+    nullish: bool,
+}
+
+struct Checker<'p, 'a> {
+    program: &'p ComponentProgram<'a>,
+    resolve_references: FxHashSet<Span>,
+    /// Identifiers already looked up for the current URL. Each one resolves only
+    /// once, which also stops cycles.
+    visited: FxHashSet<Span>,
+    allowed: Allowed,
+}
+
+/// What an object literal assigns to a property.
+enum PropertyLookup<'a> {
+    Found(&'a Expression<'a>),
+    Absent,
+    /// Possibly set, by a spread or a computed key we can't resolve.
+    Unknown,
+}
+
+impl<'a> Checker<'_, 'a> {
+    fn check(&mut self, url: &'a Expression<'a>, allowed: Allowed) -> bool {
+        self.visited.clear();
+        self.allowed = allowed;
+        self.is_value_allowed(url)
+    }
+
+    fn check_link(&mut self, element: &Element<'_>, index: usize) -> bool {
+        match value_start(element, index) {
+            None => true,
+            Some(ValueStart::Text { value, .. }) => {
+                is_absolute_url(value) || value.starts_with('#')
             }
-            Expression::ConditionalExpression(c) => {
-                walk(&c.consequent, needle, sem, seen) || walk(&c.alternate, needle, sem, seen)
-            }
-            Expression::LogicalExpression(l) => {
-                walk(&l.left, needle, sem, seen) || walk(&l.right, needle, sem, seen)
-            }
-            Expression::Identifier(id) => {
-                let Some(sem) = sem else { return false };
-                let name = id.name.as_str();
-                if !seen.insert(name.to_string()) {
-                    return false;
-                }
-                let scoping = sem.scoping();
-                let Some(sid) = scoping.find_binding(scoping.root_scope_id(), name.into()) else {
-                    return false;
+            Some(ValueStart::Expression { content, .. }) => {
+                let allowed = Allowed {
+                    absolute: true,
+                    empty: false,
+                    fragment: true,
+                    nullish: true,
                 };
-                let decl_node_id = scoping.symbol_declaration(sid);
-                let init = std::iter::once(decl_node_id)
-                    .chain(sem.nodes().ancestor_ids(decl_node_id))
-                    .find_map(|aid| match sem.nodes().kind(aid) {
-                        AstKind::VariableDeclarator(vd) => vd.init.as_ref(),
-                        _ => None,
-                    });
-                init.is_some_and(|e| walk(e, needle, Some(sem), seen))
+                self.program
+                    .expression_at(content)
+                    .is_none_or(|url| self.check(url, allowed))
+            }
+        }
+    }
+
+    fn is_value_allowed(&mut self, value: &'a Expression<'a>) -> bool {
+        match value {
+            Expression::Identifier(identifier) => {
+                if let Some(symbol) = self.find_variable(identifier) {
+                    if let Some(declarator) = self.program.plain_declarator(symbol) {
+                        return is_resolved_pathname_variable(
+                            self.program,
+                            symbol,
+                            self.allowed.nullish,
+                        ) || declarator
+                            .init
+                            .as_ref()
+                            .is_some_and(|init| self.is_value_allowed(init));
+                    }
+                    if self.is_each_item_allowed(symbol, None) {
+                        return true;
+                    }
+                }
+            }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if self.is_member_allowed(value) {
+                    return true;
+                }
+            }
+            Expression::ConditionalExpression(conditional) => {
+                return self.is_value_allowed(&conditional.consequent)
+                    && self.is_value_allowed(&conditional.alternate);
+            }
+            _ => {}
+        }
+        (self.allowed.absolute && contains_absolute_url(value))
+            || (self.allowed.empty && is_empty_string(value))
+            || (self.allowed.fragment && self.is_fragment(value))
+            || (self.allowed.nullish && is_nullish(value))
+            || is_resolved_pathname(self.program, value, self.allowed.nullish)
+            || self.is_resolve_call(value)
+    }
+
+    /// Check every value an `{#each}` variable (or its member `key`) can take.
+    fn is_each_item_allowed(&mut self, symbol: SymbolId, key: Option<&str>) -> bool {
+        let Some(each) = self.program.each_binding(symbol) else {
+            return false;
+        };
+        let Some(array) = self.resolve_array(each.array) else {
+            return false;
+        };
+        array.elements.iter().all(|element| {
+            let mut bound = element
+                .as_expression()
+                .and_then(|element| self.destructured_value(each.pattern, element, symbol));
+            if let Some(key) = key {
+                bound = bound.and_then(|bound| self.access(bound, key));
+            }
+            bound.is_some_and(|bound| self.is_value_allowed(bound))
+        })
+    }
+
+    fn is_member_allowed(&mut self, value: &'a Expression<'a>) -> bool {
+        let Some((object, key)) = self.member_access(value) else {
+            return false;
+        };
+        let object = if let Expression::Identifier(identifier) = object {
+            let Some(symbol) = self.find_variable(identifier) else {
+                return false;
+            };
+            if self.is_each_item_allowed(symbol, Some(&key)) {
+                return true;
+            }
+            let declarator = self.program.plain_declarator(symbol);
+            let Some(init) = declarator.and_then(|declarator| declarator.init.as_ref()) else {
+                return false;
+            };
+            init
+        } else {
+            object
+        };
+        self.access(object, &key)
+            .is_some_and(|target| self.is_value_allowed(target))
+    }
+
+    fn find_variable(&mut self, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
+        if !self.visited.insert(identifier.span) {
+            return None;
+        }
+        self.program.symbol_of(identifier)
+    }
+
+    fn variable_init(
+        &mut self,
+        identifier: &IdentifierReference<'_>,
+    ) -> Option<&'a Expression<'a>> {
+        let symbol = self.find_variable(identifier)?;
+        self.program.plain_declarator(symbol)?.init.as_ref()
+    }
+
+    /// The object and property name of a member expression.
+    fn member_access(&self, value: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String)> {
+        match value {
+            Expression::StaticMemberExpression(member) => {
+                Some((&member.object, member.property.name.to_string()))
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let key = static_value(&member.expression, Some(&self.program.semantic))?;
+                Some((&member.object, key.to_js_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value that `symbol` gets when `pattern` destructures `value`.
+    fn destructured_value(
+        &mut self,
+        pattern: &BindingPattern<'_>,
+        value: &'a Expression<'a>,
+        symbol: SymbolId,
+    ) -> Option<&'a Expression<'a>> {
+        match pattern {
+            BindingPattern::BindingIdentifier(identifier) => {
+                (identifier.symbol_id() == symbol).then_some(value)
+            }
+            BindingPattern::ObjectPattern(object) => {
+                object.properties.iter().find_map(|property| {
+                    let semantic = Some(&self.program.semantic);
+                    let key = property_name(&property.key, semantic)?;
+                    let value = self.object_property(value, &key)?;
+                    self.destructured_value(&property.value, value, symbol)
+                })
+            }
+            BindingPattern::ArrayPattern(array) => {
+                array
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, element)| {
+                        let value = self.array_element(value, index)?;
+                        self.destructured_value(element.as_binding_pattern()?, value, symbol)
+                    })
+            }
+            BindingPattern::AssignmentPattern(_) => None,
+        }
+    }
+
+    fn access(&mut self, value: &'a Expression<'a>, key: &str) -> Option<&'a Expression<'a>> {
+        match array_index(key) {
+            Some(index) => self.array_element(value, index),
+            None => self.object_property(value, key),
+        }
+    }
+
+    fn array_element(
+        &mut self,
+        value: &'a Expression<'a>,
+        index: usize,
+    ) -> Option<&'a Expression<'a>> {
+        let array = self.resolve_array(value)?;
+        self.flatten_elements(array, index)?
+            .get(index)
+            .copied()
+            .flatten()
+    }
+
+    /// The first `index + 1` elements with spreads expanded, holes are `None`.
+    /// `None` when a spread before that has an unknown length.
+    fn flatten_elements(
+        &mut self,
+        array: &'a ArrayExpression<'a>,
+        index: usize,
+    ) -> Option<Vec<Option<&'a Expression<'a>>>> {
+        let mut flattened = Vec::new();
+        for element in &array.elements {
+            if flattened.len() > index {
+                break;
+            }
+            match element {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    let array = self.resolve_array(&spread.argument)?;
+                    flattened.extend(self.flatten_elements(array, index - flattened.len())?);
+                }
+                element => flattened.push(element.as_expression()),
+            }
+        }
+        Some(flattened)
+    }
+
+    fn object_property(
+        &mut self,
+        value: &'a Expression<'a>,
+        key: &str,
+    ) -> Option<&'a Expression<'a>> {
+        match self.lookup_property(value, key) {
+            PropertyLookup::Found(value) => Some(value),
+            PropertyLookup::Absent | PropertyLookup::Unknown => None,
+        }
+    }
+
+    /// The last write wins, but one we can't resolve hides everything before it.
+    fn lookup_property(&mut self, value: &'a Expression<'a>, key: &str) -> PropertyLookup<'a> {
+        let Some(object) = self.resolve_object(value) else {
+            return PropertyLookup::Unknown;
+        };
+        let mut result = PropertyLookup::Absent;
+        for property in &object.properties {
+            match property {
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    match self.lookup_property(&spread.argument, key) {
+                        PropertyLookup::Absent => {}
+                        lookup => result = lookup,
+                    }
+                }
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    let semantic = Some(&self.program.semantic);
+                    match property_name(&property.key, semantic) {
+                        Some(name) if name == key => {
+                            result = PropertyLookup::Found(&property.value);
+                        }
+                        Some(_) => {}
+                        None => result = PropertyLookup::Unknown,
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    let name = property_name(&method.key, Some(&self.program.semantic));
+                    if name.is_none_or(|name| name == key) {
+                        result = PropertyLookup::Unknown;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn resolve_array(&mut self, value: &'a Expression<'a>) -> Option<&'a ArrayExpression<'a>> {
+        match value {
+            Expression::ArrayExpression(array) => Some(array),
+            _ => {
+                let source = self.literal_source(value)?;
+                self.resolve_array(source)
+            }
+        }
+    }
+
+    fn resolve_object(&mut self, value: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
+        match value {
+            Expression::ObjectExpression(object) => Some(object),
+            _ => {
+                let source = self.literal_source(value)?;
+                self.resolve_object(source)
+            }
+        }
+    }
+
+    /// One step from a variable or member expression towards the literal behind it.
+    fn literal_source(&mut self, value: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+        if let Expression::Identifier(identifier) = value {
+            return self.variable_init(identifier);
+        }
+        let (object, key) = self.member_access(value)?;
+        self.access(object, &key)
+    }
+
+    fn is_resolve_call(&self, value: &Expression<'_>) -> bool {
+        let Expression::CallExpression(call) = value else {
+            return false;
+        };
+        match &call.callee {
+            Expression::Identifier(callee) => self.resolve_references.contains(&callee.span),
+            Expression::StaticMemberExpression(callee) => {
+                self.resolve_references.contains(&callee.property.span)
             }
             _ => false,
         }
     }
-    walk(&expr, needle, instance_sem, &mut FxHashSet::default())
-}
 
-fn callee_static_name(callee: &Expression<'_>) -> Option<String> {
-    match callee {
-        Expression::Identifier(id) => Some(id.name.to_string()),
-        Expression::StaticMemberExpression(mem) => {
-            if let Expression::Identifier(id) = &mem.object {
-                Some(format!("{}.{}", id.name, mem.property.name))
-            } else {
-                None
+    /// Whether the URL starts with `#`.
+    fn is_fragment(&mut self, value: &'a Expression<'a>) -> bool {
+        match value {
+            Expression::StringLiteral(literal) => literal.value.starts_with('#'),
+            Expression::TemplateLiteral(template) => {
+                template
+                    .expressions
+                    .first()
+                    .is_some_and(|first| self.is_fragment(first))
+                    || template
+                        .quasis
+                        .first()
+                        .is_some_and(|first| first.value.raw.starts_with('#'))
             }
+            Expression::BinaryExpression(binary) => {
+                binary.operator == BinaryOperator::Addition && self.is_fragment(&binary.left)
+            }
+            Expression::Identifier(identifier) => self
+                .variable_init(identifier)
+                .is_some_and(|init| self.is_fragment(init)),
+            _ => false,
         }
-        _ => None,
     }
 }
 
-/// Is this a call to resolve/asset (or aliased/namespaced variant)?
-fn is_resolve_call(expr: &Expression<'_>, resolve_locals: &[String]) -> bool {
-    let Expression::CallExpression(ce) = expr else {
-        return false;
-    };
-    let Some(text) = callee_static_name(&ce.callee) else {
-        return false;
-    };
-    resolve_locals.iter().any(|r| r == &text)
+fn is_nullish(value: &Expression<'_>) -> bool {
+    matches!(value, Expression::NullLiteral(_)) || value.is_specific_id("undefined")
 }
 
-/// Script-side: is the nav-call's first argument safe?
-fn is_safe_nav_arg<'a>(
-    expr: &'a Expression<'a>,
-    resolve_locals: &[String],
-    semantic: &'a Semantic<'a>,
-    seen: &mut FxHashSet<oxc::semantic::SymbolId>,
-) -> bool {
-    if static_string_prefix(expr).is_some_and(|p| is_exempt_href(&p)) {
-        return true;
-    }
-    match expr {
-        Expression::CallExpression(_) => is_resolve_call(expr, resolve_locals),
-        Expression::NullLiteral(_) => true,
-        Expression::Identifier(id) => {
-            if id.name == "undefined" {
-                return true;
-            }
-            let reference = semantic.scoping().get_reference(id.reference_id());
-            let Some(sid) = reference.symbol_id() else {
-                return false;
-            };
-            if !seen.insert(sid) {
-                return false; // recursion guard
-            }
-            // Find the symbol's initializer.
-            let decl_node_id = semantic.scoping().symbol_declaration(sid);
-            let init = std::iter::once(decl_node_id)
-                .chain(semantic.nodes().ancestor_ids(decl_node_id))
-                .find_map(|aid| match semantic.nodes().kind(aid) {
-                    AstKind::VariableDeclarator(vd) => vd.init.as_ref(),
-                    _ => None,
-                });
-            match init {
-                Some(init_expr) => is_safe_nav_arg(init_expr, resolve_locals, semantic, seen),
-                None => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Parse a template-expression text and classify it as safe or not.
-fn is_safe_template_expr<'a>(
-    expr_text: &str,
-    resolve_locals: &[String],
-    instance_sem: Option<&'a Semantic<'a>>,
-) -> bool {
-    let alloc = Allocator::default();
-    let parsed = Parser::new(&alloc, expr_text, SourceType::mjs()).parse_expression();
-    let Ok(expr) = parsed else {
-        // Fallback: lenient — don't flag if we can't parse.
-        return true;
-    };
-    let mut seen = FxHashSet::default();
-    is_safe_template_root(&expr, resolve_locals, instance_sem, &mut seen)
-}
-
-/// Top-level safety check for a template-attribute expression. Differs from
-/// `is_safe_nav_arg` only slightly: for Identifier refs, we look up the
-/// declaration in the instance script's semantic model.
-fn is_safe_template_root<'a>(
-    expr: &Expression<'_>,
-    resolve_locals: &[String],
-    instance_sem: Option<&'a Semantic<'a>>,
-    seen: &mut FxHashSet<String>,
-) -> bool {
-    if static_string_prefix(expr).is_some_and(|p| is_exempt_href(&p)) {
-        return true;
-    }
-    match expr {
-        Expression::CallExpression(_) => is_resolve_call(expr, resolve_locals),
-        Expression::NullLiteral(_) => true,
-        Expression::Identifier(id) => {
-            if id.name == "undefined" {
-                return true;
-            }
-            // The parsed expression's Identifier doesn't have a reference_id
-            // resolved against our instance semantic. Resolve by NAME in root scope.
-            let name = id.name.as_str();
-            if !seen.insert(name.to_string()) {
-                return false;
-            }
-            let Some(sem) = instance_sem else {
-                return false;
-            };
-            let scoping = sem.scoping();
-            let Some(sid) = scoping.find_binding(scoping.root_scope_id(), name.into()) else {
-                return false;
-            };
-            let decl_node_id = scoping.symbol_declaration(sid);
-            let init = std::iter::once(decl_node_id)
-                .chain(sem.nodes().ancestor_ids(decl_node_id))
-                .find_map(|aid| match sem.nodes().kind(aid) {
-                    AstKind::VariableDeclarator(vd) => vd.init.as_ref(),
-                    _ => None,
-                });
-            match init {
-                Some(init_expr) => is_safe_instance_expr(init_expr, resolve_locals, sem, seen),
-                None => false,
-            }
-        }
-        // `{foo ?? '/bar'}`, etc. — conservative: flag.
-        _ => false,
-    }
-}
-
-/// Safety check for an expression in the instance script (uses instance semantic
-/// for reference resolution).
-fn is_safe_instance_expr<'a>(
-    expr: &'a Expression<'a>,
-    resolve_locals: &[String],
-    sem: &'a Semantic<'a>,
-    seen: &mut FxHashSet<String>,
-) -> bool {
-    if static_string_prefix(expr).is_some_and(|p| is_exempt_href(&p)) {
-        return true;
-    }
-    match expr {
-        Expression::CallExpression(_) => is_resolve_call(expr, resolve_locals),
-        Expression::NullLiteral(_) => true,
-        Expression::Identifier(id) => {
-            if id.name == "undefined" {
-                return true;
-            }
-            let name = id.name.as_str();
-            if !seen.insert(name.to_string()) {
-                return false;
-            }
-            let reference = sem.scoping().get_reference(id.reference_id());
-            let Some(sid) = reference.symbol_id() else {
-                return false;
-            };
-            let decl_node_id = sem.scoping().symbol_declaration(sid);
-            let init = std::iter::once(decl_node_id)
-                .chain(sem.nodes().ancestor_ids(decl_node_id))
-                .find_map(|aid| match sem.nodes().kind(aid) {
-                    AstKind::VariableDeclarator(vd) => vd.init.as_ref(),
-                    _ => None,
-                });
-            match init {
-                Some(init_expr) => is_safe_instance_expr(init_expr, resolve_locals, sem, seen),
-                None => false,
-            }
-        }
-        _ => false,
-    }
+/// The index a canonical array key like `"0"` refers to.
+fn array_index(key: &str) -> Option<usize> {
+    let index: usize = key.parse().ok()?;
+    (index.to_string() == key).then_some(index)
 }

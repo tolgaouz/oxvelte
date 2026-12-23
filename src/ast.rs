@@ -57,6 +57,7 @@ pub enum TemplateNode<'a> {
     RawMustacheTag(RawMustacheTag<'a>),
     DebugTag(DebugTag<'a>),
     ConstTag(ConstTag<'a>),
+    DeclarationTag(DeclarationTag<'a>),
     RenderTag(RenderTag<'a>),
     Comment(Comment),
     IfBlock(IfBlock<'a>),
@@ -347,6 +348,18 @@ pub struct ConstTag<'a> {
     pub _phantom: PhantomData<&'a ()>,
 }
 
+/// Svelte 5 declaration tag: `{const x = 1}` or `{let count = $state(0)}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeclarationTag<'a> {
+    /// Full declaration source including the keyword, e.g. `const x = 1`.
+    pub declaration: String,
+    pub span: Span,
+    #[serde(skip)]
+    pub declaration_span: Span,
+    #[serde(skip)]
+    pub _phantom: PhantomData<&'a ()>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RenderTag<'a> {
     pub expression: String,
@@ -462,6 +475,9 @@ pub struct Script {
     /// True when the `<script>` open tag has a boolean `strictEvents` attribute.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_events: bool,
+    /// True when the `<script>` open tag has a `generics="…"` attribute.
+    #[serde(skip)]
+    pub has_generics: bool,
     pub span: Span,
     #[serde(skip)]
     pub attrs_span: Span,

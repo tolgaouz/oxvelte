@@ -55,23 +55,23 @@ impl RuleEntry {
 
 impl OxvelteConfig {
     /// Load config from the nearest `oxvelte.config.json` walking up from `start_dir`.
-    pub fn load(start_dir: &Path) -> Self {
-        let mut dir = start_dir;
-        loop {
-            let config_path = dir.join("oxvelte.config.json");
-            if config_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&config_path) {
-                    if let Ok(config) = Self::parse(&content) {
-                        return config;
-                    }
-                }
-            }
-            match dir.parent() {
-                Some(parent) => dir = parent,
-                None => break,
-            }
-        }
-        Self::default()
+    /// Returns the default config when there is none, and an error when the file
+    /// can't be read or parsed.
+    pub fn load(start_dir: &Path) -> Result<Self, String> {
+        let start_dir = start_dir
+            .canonicalize()
+            .unwrap_or_else(|_| start_dir.to_path_buf());
+        let Some(path) = start_dir
+            .ancestors()
+            .map(|dir| dir.join("oxvelte.config.json"))
+            .find(|path| path.is_file())
+        else {
+            return Ok(Self::default());
+        };
+        std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|content| Self::parse(&content))
+            .map_err(|e| format!("Error reading config {}: {e}", path.display()))
     }
 
     /// Parse config from a JSON string.
@@ -121,6 +121,11 @@ impl OxvelteConfig {
     /// Check if a rule is explicitly disabled.
     pub fn is_rule_off(&self, rule_name: &str) -> bool {
         self.rules.get(rule_name).is_some_and(|e| e.is_off())
+    }
+
+    /// Check if a rule is explicitly enabled.
+    pub fn is_rule_on(&self, rule_name: &str) -> bool {
+        self.rules.get(rule_name).is_some_and(|e| !e.is_off())
     }
 
     /// Convert from an ESLint-style config (flat or legacy).

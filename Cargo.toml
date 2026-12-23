@@ -2,6 +2,7 @@
 name = "oxvelte"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.98"
 license = "MIT"
 description = "A fast Svelte linter written in Rust — drop-in replacement for eslint-plugin-svelte, 4-25x faster"
 repository = "https://github.com/tolgaouz/oxvelte"
@@ -22,8 +23,8 @@ default = []
 custom-rules = ["dep:boa_engine"]
 
 [dependencies]
-oxc = { version = "=0.128.0", features = ["full", "serialize"] }
-oxc_diagnostics = "=0.128.0"
+oxc = { version = "=0.164.0", features = ["full", "serialize"] }
+oxc_diagnostics = "=0.164.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
@@ -40,6 +41,7 @@ cssparser = "0.36"
 
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
+serde_yaml_ng = "0.10"
 
 [profile.release]
 opt-level = 3

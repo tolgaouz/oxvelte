@@ -40,6 +40,7 @@ pub fn parse<'a>(source: &'a str, allocator: &'a Allocator) -> ParseResult<'a> {
         module: false,
         lang: r.lang.map(|s| s.to_string()),
         strict_events: r.strict_events,
+        has_generics: r.has_generics,
         span: r.span,
         attrs_span: r.attrs_span,
         content_span: r.content_span,
@@ -49,6 +50,7 @@ pub fn parse<'a>(source: &'a str, allocator: &'a Allocator) -> ParseResult<'a> {
         module: true,
         lang: r.lang.map(|s| s.to_string()),
         strict_events: r.strict_events,
+        has_generics: r.has_generics,
         span: r.span,
         attrs_span: r.attrs_span,
         content_span: r.content_span,
@@ -102,7 +104,7 @@ fn populate_attribute_expression_asts<'a>(
             return None;
         }
         let result = crate::parser::expression::parse_template_expression(trimmed, allocator);
-        if !result.errors.is_empty() {
+        if result.diagnostics.has_errors() {
             return None;
         }
         let expr = crate::parser::expression::unwrap_template_expression(&result)?;
@@ -196,6 +198,7 @@ struct Region<'a> {
     content: &'a str,
     lang: Option<&'a str>,
     strict_events: bool,
+    has_generics: bool,
     span: Span,
     attrs_span: Span,
     content_span: Span,
@@ -229,7 +232,7 @@ fn extract_regions<'a>(source: &'a str) -> Regions<'a> {
             TokenKind::EndTag { name } => {
                 if let Some(idx) = element_stack
                     .iter()
-                    .rposition(|open| open.eq_ignore_ascii_case(name))
+                    .rposition(|open| *open == name)
                 {
                     element_stack.truncate(idx);
                 }
@@ -246,12 +249,12 @@ fn extract_regions<'a>(source: &'a str) -> Regions<'a> {
                     || !element_stack.is_empty()
                     || element_stack
                         .iter()
-                        .any(|open| open.eq_ignore_ascii_case("svelte:head"))
+                        .any(|open| *open == "svelte:head")
                 {
                     continue;
                 }
 
-                if name.eq_ignore_ascii_case("script") {
+                if name == "script" {
                     if !closed {
                         regions
                             .errors
@@ -283,6 +286,7 @@ fn extract_regions<'a>(source: &'a str) -> Regions<'a> {
                         content,
                         lang: extract_attr(attrs, "lang"),
                         strict_events: has_bool_attr(attrs, "strictEvents"),
+                        has_generics: extract_attr(attrs, "generics").is_some(),
                         span: token.span,
                         attrs_span,
                         content_span,
@@ -303,7 +307,7 @@ fn extract_regions<'a>(source: &'a str) -> Regions<'a> {
                     } else {
                         regions.instance = Some(region);
                     }
-                } else if name.eq_ignore_ascii_case("style") {
+                } else if name == "style" {
                     if !closed {
                         regions
                             .errors
@@ -313,6 +317,7 @@ fn extract_regions<'a>(source: &'a str) -> Regions<'a> {
                         content,
                         lang: extract_attr(attrs, "lang"),
                         strict_events: false,
+                        has_generics: false,
                         span: token.span,
                         attrs_span,
                         content_span,
@@ -818,18 +823,19 @@ mod tests {
     }
 
     #[test]
-    fn test_script_close_tag_is_case_insensitive() {
+    fn test_capitalized_script_and_style_are_components() {
         let alloc = Allocator::default();
-        let r = parse("<SCRIPT>let x = 1;</script>", &alloc);
-        assert_eq!(r.ast.instance.unwrap().content, "let x = 1;");
-        assert!(r.ast.html.nodes.is_empty());
+        let r = parse("<Script>a{b}</Script><Style>c</Style>", &alloc);
+        assert!(r.ast.instance.is_none());
+        assert!(r.ast.css.is_none());
+        assert_eq!(r.ast.html.nodes.len(), 2);
         assert!(r.errors.is_empty());
     }
 
     #[test]
-    fn test_uppercase_void_element_does_not_hide_top_level_script() {
+    fn test_void_element_does_not_hide_top_level_script() {
         let alloc = Allocator::default();
-        let r = parse("<BR><script>let x = 1;</script>", &alloc);
+        let r = parse("<br><script>let x = 1;</script>", &alloc);
         assert_eq!(r.ast.instance.unwrap().content, "let x = 1;");
         assert!(r.errors.is_empty());
     }

@@ -1,9 +1,9 @@
-//! `svelte/no-dupe-use-directives` — disallow duplicate use directives.
+//! `svelte/no-dupe-use-directives` — disallow duplicate `use:` directives.
 //! ⭐ Recommended
 
-use crate::ast::{Attribute, DirectiveKind, TemplateNode};
-use crate::linter::rules::directive_expression_key;
-use crate::linter::{walk_template_nodes, LintContext, Rule};
+use super::dupe_directives::report_duplicates;
+use crate::ast::DirectiveKind;
+use crate::linter::{LintContext, Rule};
 
 pub struct NoDupeUseDirectives;
 
@@ -16,37 +16,12 @@ impl Rule for NoDupeUseDirectives {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        use std::collections::HashMap;
-        walk_template_nodes(&ctx.ast.html, &mut |node| {
-            let TemplateNode::Element(el) = node else {
-                return;
-            };
-            let mut groups: HashMap<String, Vec<(String, oxc::span::Span)>> = HashMap::new();
-            for attr in &el.attributes {
-                if let Attribute::Directive {
-                    kind: DirectiveKind::Use,
-                    name,
-                    value,
-                    span,
-                    ..
-                } = attr
-                {
-                    let expr = directive_expression_key(value);
-                    groups.entry(name.clone()).or_default().push((expr, *span));
-                }
-            }
-            for (name, entries) in &groups {
-                let mut by_expr: HashMap<&str, Vec<oxc::span::Span>> = HashMap::new();
-                for (expr, span) in entries {
-                    by_expr.entry(expr.as_str()).or_default().push(*span);
-                }
-                for spans in by_expr.values().filter(|s| s.len() >= 2) {
-                    for span in spans {
-                        ctx.diagnostic(format!("Duplicate use directive 'use:{}'.", name), *span);
-                    }
-                }
-            }
+    fn run(&self, ctx: &mut LintContext) {
+        report_duplicates(ctx, |kind, name, modifiers| {
+            matches!(kind, DirectiveKind::Use).then(|| {
+                let modifiers: String = modifiers.iter().map(|m| format!("|{m}")).collect();
+                format!("use:{name}{modifiers}")
+            })
         });
     }
 }

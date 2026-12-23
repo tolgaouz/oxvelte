@@ -1,9 +1,10 @@
 //! `svelte/shorthand-attribute` — enforce use of shorthand syntax for attributes.
 //! 🔧 Fixable
 
-use crate::ast::{Attribute, AttributeValue, TemplateNode};
+use super::attribute_parts::{is_shorthand_attribute, value_parts, ValuePart};
+use crate::ast::{Attribute, TemplateNode};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
-use oxc::ast::ast::Expression;
+use oxc::span::Span;
 
 pub struct ShorthandAttribute;
 
@@ -16,66 +17,56 @@ impl Rule for ShorthandAttribute {
         true
     }
 
-    fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let prefer_never = ctx
-            .config
-            .options
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.get("prefer"))
-            .and_then(|v| v.as_str())
-            == Some("never");
+    fn run(&self, ctx: &mut LintContext) {
+        let options = ctx.config.options.as_ref();
+        let prefer_never = options.and_then(|v| v.pointer("/0/prefer")?.as_str()) == Some("never");
 
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             let TemplateNode::Element(el) = node else {
                 return;
             };
             for (idx, attr) in el.attributes.iter().enumerate() {
-                if let Attribute::NormalAttribute {
-                    name,
-                    value: AttributeValue::Expression(expr),
-                    span,
-                } = attr
-                {
-                    let expression = el.attribute_meta.get(idx).and_then(|m| m.expression_ast);
-                    if !expression_is_identifier(expression, expr, name) {
-                        continue;
-                    }
-                    let src = &ctx.source[span.start as usize..span.end as usize];
-                    if prefer_never && src.starts_with('{') {
-                        let key = expression_identifier_name(expression).unwrap_or(name.as_str());
-                        ctx.diagnostic_with_fix(
-                            "Expected regular attribute syntax.",
-                            *span,
-                            Fix {
-                                span: *span,
-                                replacement: format!("{key}={{{key}}}"),
-                            },
-                        );
-                    } else if !prefer_never && !src.starts_with('{') {
-                        ctx.diagnostic_with_fix(
-                            "Expected shorthand attribute.",
-                            *span,
-                            Fix {
-                                span: *span,
-                                replacement: format!("{{{name}}}"),
-                            },
-                        );
-                    }
+                let Attribute::NormalAttribute { name, span, .. } = attr else {
+                    continue;
+                };
+                let [ValuePart::Mustache {
+                    span: mustache,
+                    expression: Some(expression),
+                }] = value_parts(ctx.source, el, idx)[..]
+                else {
+                    continue;
+                };
+                let Some(variable) = expression.identifier_name() else {
+                    continue;
+                };
+                let shorthand = is_shorthand_attribute(el, idx);
+                if prefer_never && shorthand {
+                    ctx.diagnostic_with_fix(
+                        "Expected regular attribute syntax.",
+                        *span,
+                        Fix {
+                            span: Span::empty(span.start),
+                            replacement: format!("{variable}="),
+                        },
+                    );
+                } else if !prefer_never && !shorthand && name == variable {
+                    // Svelte rejects comments and parentheses in the shorthand.
+                    let text = mustache.source_text(ctx.source);
+                    let replacement = if text[1..text.len() - 1].trim() == variable {
+                        text.to_string()
+                    } else {
+                        format!("{{{variable}}}")
+                    };
+                    ctx.diagnostic_with_fix(
+                        "Expected shorthand attribute.",
+                        *span,
+                        Fix {
+                            span: *span,
+                            replacement,
+                        },
+                    );
                 }
             }
         });
     }
-}
-
-fn expression_identifier_name<'a>(expr: Option<&'a Expression<'a>>) -> Option<&'a str> {
-    match expr {
-        Some(Expression::Identifier(id)) => Some(id.name.as_str()),
-        _ => None,
-    }
-}
-
-fn expression_is_identifier(expr: Option<&Expression>, raw: &str, expected: &str) -> bool {
-    expression_identifier_name(expr).map_or_else(|| raw.trim() == expected, |name| name == expected)
 }

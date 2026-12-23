@@ -127,9 +127,7 @@ impl<'a> Iterator for SvelteScanner<'a> {
             let self_closing = attrs.trim_end().ends_with('/');
             let name = &self.source[name_start..name_end];
 
-            if !self_closing
-                && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
-            {
+            if !self_closing && matches!(name, "script" | "style") {
                 let content_start = (tag_end + 1).min(self.source.len());
                 let (content_end, block_end, closed) =
                     find_close_tag(self.source, name, content_start)
@@ -442,7 +440,7 @@ pub(crate) fn read_tag_name_end(source: &str, mut pos: usize) -> usize {
 
 fn find_close_tag(source: &str, tag_name: &str, mut search_from: usize) -> Option<(usize, usize)> {
     let prefix = format!("</{}", tag_name);
-    while let Some(pos) = find_ascii_case_insensitive(&source[search_from..], &prefix) {
+    while let Some(pos) = source[search_from..].find(&prefix) {
         let abs_pos = search_from + pos;
         if !is_tag_name_boundary(source, abs_pos + prefix.len()) {
             search_from = abs_pos + prefix.len();
@@ -460,17 +458,6 @@ fn find_close_tag(source: &str, tag_name: &str, mut search_from: usize) -> Optio
     None
 }
 
-pub(crate) fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
 pub(crate) fn starts_with_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     haystack
         .as_bytes()
@@ -478,15 +465,14 @@ pub(crate) fn starts_with_ascii_case_insensitive(haystack: &str, needle: &str) -
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// Tag names are case-sensitive in Svelte: `<input>` is void, `<Input>` is a component.
 pub(crate) fn is_html_void_element(name: &str) -> bool {
     const VOID_ELEMENTS: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
+        "area", "base", "br", "col", "command", "embed", "hr", "img", "input", "keygen", "link",
+        "meta", "param", "source", "track", "wbr",
     ];
 
-    VOID_ELEMENTS
-        .iter()
-        .any(|void| name.eq_ignore_ascii_case(void))
+    VOID_ELEMENTS.contains(&name)
 }
 
 fn has_spaced_word_boundary(source: &str, start: usize, word_len: usize) -> bool {

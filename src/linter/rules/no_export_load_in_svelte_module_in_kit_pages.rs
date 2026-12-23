@@ -1,6 +1,8 @@
-//! `svelte/no-export-load-in-svelte-module-in-kit-pages` — disallow exporting load in SvelteKit page module scripts.
+//! `svelte/no-export-load-in-svelte-module-in-kit-pages` — disallow exporting load
+//! functions in `*.svelte` module in SvelteKit page components.
 //! ⭐ Recommended (SvelteKit)
 
+use super::sveltekit::route_component;
 use crate::linter::{LintContext, Rule};
 use oxc::ast::ast::{BindingPattern, Declaration, Statement};
 use oxc::span::Span;
@@ -17,66 +19,44 @@ impl Rule for NoExportLoadInSvelteModuleInKitPages {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        if let Some(fp) = &ctx.file_path {
-            let fname = fp.rsplit('/').next().unwrap_or(fp);
-            let is_page = ["+page.svelte", "+layout.svelte", "+error.svelte"]
-                .iter()
-                .any(|s| fname == *s || fname.ends_with(s));
-            if !is_page {
-                return;
-            }
-            if let Some(routes_dir) = ctx
-                .config
-                .settings
-                .as_ref()
-                .and_then(|s| s.get("svelte"))
-                .and_then(|s| s.get("kit"))
-                .and_then(|s| s.get("files"))
-                .and_then(|s| s.get("routes"))
-                .and_then(|s| s.as_str())
-            {
-                if !fp.contains(routes_dir) {
-                    return;
-                }
-            }
-        }
-        let Some(module_sem) = ctx.module_semantic else {
+        let Some(semantic) = ctx.module_semantic else {
             return;
         };
-        let module_offset = ctx.module_content_offset;
-        for stmt in &module_sem.nodes().program().body {
-            let Statement::ExportNamedDeclaration(exp) = stmt else {
+        if route_component(ctx).is_none() {
+            return;
+        }
+        let offset = ctx.module_content_offset;
+        for statement in &semantic.nodes().program().body {
+            let Statement::ExportDeclaration(export) = statement else {
                 continue;
             };
-            let Some(decl) = &exp.declaration else {
+            let Some(span) = load_name(&export.declaration) else {
                 continue;
             };
-            let load_span = match decl {
-                Declaration::FunctionDeclaration(f) => {
-                    if f.id.as_ref().map_or(false, |id| id.name == "load") {
-                        f.id.as_ref().map(|id| id.span)
-                    } else {
-                        None
-                    }
-                }
-                Declaration::VariableDeclaration(vd) => vd.declarations.iter().find_map(|d| {
-                    if let BindingPattern::BindingIdentifier(id) = &d.id {
-                        if id.name == "load" {
-                            return Some(id.span);
-                        }
-                    }
-                    None
-                }),
-                _ => None,
-            };
-            if let Some(span) = load_span {
-                let s = module_offset + span.start;
-                let e = module_offset + span.end;
-                ctx.diagnostic(
-                    "Do not export `load` from a component's module script. Use `+page.ts` or `+layout.ts` instead.",
-                    Span::new(s, e),
-                );
-            }
+            ctx.diagnostic(
+                "disallow exporting load functions in `*.svelte` module in SvelteKit page components.",
+                Span::new(offset + span.start, offset + span.end),
+            );
         }
     }
+}
+
+/// The span of the name `load` when `declaration` declares it.
+fn load_name(declaration: &Declaration<'_>) -> Option<Span> {
+    let identifiers = match declaration {
+        Declaration::FunctionDeclaration(function) => vec![function.id.as_ref()?],
+        Declaration::VariableDeclaration(variables) => variables
+            .declarations
+            .iter()
+            .filter_map(|declarator| match &declarator.id {
+                BindingPattern::BindingIdentifier(identifier) => Some(&**identifier),
+                _ => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    identifiers
+        .into_iter()
+        .find(|identifier| identifier.name == "load")
+        .map(|identifier| identifier.span)
 }

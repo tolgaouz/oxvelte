@@ -10,8 +10,11 @@ mod html_self_closing;
 mod infinite_reactive_loop;
 mod max_lines_per_block;
 mod no_add_event_listener;
+mod no_at_const_tags;
 mod no_at_debug_tags;
 mod no_at_html_tags;
+mod no_bind_value_on_checkable_inputs;
+mod no_conflicting_module_names;
 mod no_dom_manipulating;
 mod no_dupe_else_if_blocks;
 mod no_dupe_on_directives;
@@ -24,6 +27,7 @@ mod no_immutable_reactive_statements;
 mod no_inline_styles;
 mod no_inner_declarations;
 mod no_inspect;
+mod no_nested_style_tag;
 mod no_not_function_handler;
 mod no_object_in_text_mustaches;
 mod no_raw_special_elements;
@@ -43,7 +47,9 @@ mod no_unused_props;
 mod no_unused_svelte_ignore;
 mod no_useless_children_snippet;
 mod no_useless_mustaches;
+mod prefer_attribute_interpolation;
 mod prefer_class_directive;
+mod prefer_derived_over_derived_by;
 mod prefer_style_directive;
 mod prefer_writable_derived;
 mod require_each_key;
@@ -53,6 +59,20 @@ mod require_stores_init;
 mod shorthand_attribute;
 mod shorthand_directive;
 mod spaced_html_comment;
+mod attribute_parts;
+pub(super) mod component_model;
+mod css_selector;
+mod dupe_directives;
+mod style_declarations;
+mod sveltekit;
+mod name_pattern;
+mod postcss;
+mod reference_tracker;
+mod resolved_pathname;
+mod static_value;
+mod store_types;
+mod type_resolver;
+mod style_attribute;
 mod valid_each_key;
 
 mod no_dynamic_slot_name;
@@ -87,89 +107,6 @@ mod valid_prop_names_in_kit_pages;
 mod valid_style_parse;
 
 use super::Rule;
-use crate::ast::{AttributeValue, AttributeValuePart};
-
-pub(super) fn directive_expression_key(value: &AttributeValue) -> String {
-    match value {
-        AttributeValue::True => String::new(),
-        AttributeValue::Expression(expr) => canonical_js_expression(expr),
-        AttributeValue::Static(value) => format!("static:{value}"),
-        AttributeValue::Concat(parts) => {
-            let mut key = String::new();
-            for part in parts {
-                match part {
-                    AttributeValuePart::Static(value) => {
-                        key.push_str("static:");
-                        key.push_str(value);
-                    }
-                    AttributeValuePart::Expression(expr) => {
-                        key.push_str("expr:");
-                        key.push_str(&canonical_js_expression(expr));
-                    }
-                }
-                key.push('\0');
-            }
-            key
-        }
-    }
-}
-
-fn canonical_js_expression(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => copy_quoted(source, &mut i, &mut out),
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                let ch = source[i..].chars().next().expect("valid char boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-
-    out
-}
-
-fn copy_quoted(source: &str, i: &mut usize, out: &mut String) {
-    let bytes = source.as_bytes();
-    let quote = bytes[*i];
-
-    while *i < bytes.len() {
-        let ch = source[*i..].chars().next().expect("valid char boundary");
-        out.push(ch);
-        *i += ch.len_utf8();
-
-        if ch == '\\' {
-            if *i < bytes.len() {
-                let escaped = source[*i..].chars().next().expect("valid char boundary");
-                out.push(escaped);
-                *i += escaped.len_utf8();
-            }
-            continue;
-        }
-
-        if ch.len_utf8() == 1 && ch as u8 == quote {
-            break;
-        }
-    }
-}
 
 /// Return all implemented lint rules.
 pub fn all_rules() -> Vec<Box<dyn Rule>> {
@@ -255,7 +192,24 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(no_dynamic_slot_name::NoDynamicSlotName),
         Box::new(no_goto_without_base::NoGotoWithoutBase),
         Box::new(no_navigation_without_base::NoNavigationWithoutBase),
+        Box::new(no_nested_style_tag::NoNestedStyleTag),
+        Box::new(prefer_derived_over_derived_by::PreferDerivedOverDerivedBy),
+        Box::new(no_at_const_tags::NoAtConstTags),
+        Box::new(no_bind_value_on_checkable_inputs::NoBindValueOnCheckableInputs),
+        Box::new(no_conflicting_module_names::NoConflictingModuleNames),
+        Box::new(prefer_attribute_interpolation::PreferAttributeInterpolation),
     ]
+}
+
+/// Rules eslint-plugin-svelte has deprecated. `--all-rules` leaves them out, but a
+/// config can still turn them on.
+pub fn is_deprecated(rule_name: &str) -> bool {
+    matches!(
+        rule_name,
+        "svelte/no-dynamic-slot-name"
+            | "svelte/no-goto-without-base"
+            | "svelte/no-navigation-without-base"
+    )
 }
 
 /// Return only recommended (⭐) rules.
@@ -264,4 +218,15 @@ pub fn recommended_rules() -> Vec<Box<dyn Rule>> {
         .into_iter()
         .filter(|r| r.is_recommended())
         .collect()
+}
+
+/// Whether a variable is declared with `const`, `let`, `var` or `using`.
+fn declaration_kind(
+    semantic: &oxc::semantic::Semantic<'_>,
+    declarator: &oxc::ast::ast::VariableDeclarator<'_>,
+) -> Option<oxc::ast::ast::VariableDeclarationKind> {
+    match semantic.nodes().parent_kind(declarator.node_id.get()) {
+        oxc::ast::AstKind::VariableDeclaration(declaration) => Some(declaration.kind),
+        _ => None,
+    }
 }

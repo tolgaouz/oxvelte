@@ -1,18 +1,16 @@
 //! `svelte/experimental-require-slot-types` — require slot types to be defined
 //! for components that expose slots.
 
+use super::block_lang::second_character;
 use crate::ast::TemplateNode;
 use crate::linter::{walk_template_nodes, LintContext, Rule};
 use oxc::ast::ast::Statement;
 use oxc::ast::AstKind;
-use oxc::span::Span;
 
 pub struct ExperimentalRequireSlotTypes;
 
 fn is_ts(lang: Option<&str>) -> bool {
-    lang.map_or(false, |l| {
-        l.eq_ignore_ascii_case("ts") || l.eq_ignore_ascii_case("typescript")
-    })
+    lang.is_some_and(|l| l.eq_ignore_ascii_case("ts") || l.eq_ignore_ascii_case("typescript"))
 }
 
 impl Rule for ExperimentalRequireSlotTypes {
@@ -27,20 +25,18 @@ impl Rule for ExperimentalRequireSlotTypes {
         }
         let is_ts_file = [&ctx.ast.instance, &ctx.ast.module]
             .iter()
-            .any(|s| s.as_ref().map_or(false, |s| is_ts(s.lang.as_deref())));
+            .any(|s| s.as_ref().is_some_and(|s| is_ts(s.lang.as_deref())));
         if !is_ts_file {
             return;
         }
 
-        let mut slot_span: Option<Span> = None;
+        let mut has_slot = false;
         walk_template_nodes(&ctx.ast.html, &mut |node| {
-            if let TemplateNode::Element(el) = node {
-                if el.name == "slot" && slot_span.is_none() {
-                    slot_span = Some(el.span);
-                }
-            }
+            has_slot |= matches!(node, TemplateNode::Element(el) if el.name == "slot");
         });
-        let Some(span) = slot_span else { return };
+        if !has_slot {
+            return;
+        }
 
         // Check for `$$Slots` declaration in either semantic (instance or module).
         let has_slots = [ctx.instance_semantic, ctx.module_semantic]
@@ -59,7 +55,10 @@ impl Rule for ExperimentalRequireSlotTypes {
             });
 
         if !has_slots {
-            ctx.diagnostic("The component must define the $$Slots interface.", span);
+            ctx.diagnostic(
+                "The component must define the $$Slots interface.",
+                second_character(ctx.source),
+            );
         }
     }
 }

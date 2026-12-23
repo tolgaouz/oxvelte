@@ -1,18 +1,18 @@
-//! `svelte/valid-prop-names-in-kit-pages` — ensure exported props in SvelteKit pages
-//! use valid names (`data`, `form`, `snapshot`).
+//! `svelte/valid-prop-names-in-kit-pages` — disallow invalid props in SvelteKit
+//! route components.
 //! ⭐ Recommended
 
+use super::sveltekit::route_component;
 use crate::linter::{LintContext, Rule};
-use oxc::ast::ast::{
-    BindingPattern, Declaration, ExportNamedDeclaration, Expression, Statement,
-    VariableDeclarationKind,
-};
+use oxc::ast::ast::{BindingPattern, Expression, PropertyKey, VariableDeclarator};
+use oxc::ast::AstKind;
+use oxc::semantic::{NodeId, Semantic};
 use oxc::span::Span;
 
-const VALID_KIT_PROPS: &[&str] = &["data", "errors", "form", "params", "snapshot"];
-
-const VALID_KIT_PROPS_SVELTE5: &[&str] =
-    &["data", "errors", "form", "params", "snapshot", "children"];
+const LEGACY_PROPS: &[&str] = &["data", "form", "params", "snapshot", "errors"];
+const PAGE_PROPS: &[&str] = &["data", "form", "params", "snapshot"];
+const LAYOUT_PROPS: &[&str] = &["data", "form", "params", "snapshot", "children"];
+const ERROR_PROPS: &[&str] = &["error"];
 
 pub struct ValidPropNamesInKitPages;
 
@@ -26,136 +26,85 @@ impl Rule for ValidPropNamesInKitPages {
     }
 
     fn run<'a>(&self, ctx: &mut LintContext<'a>) {
-        let Some(file_path) = &ctx.file_path else {
-            return;
-        };
-        let fname = file_path.rsplit('/').next().unwrap_or(file_path);
-        let fname = fname.rsplit('\\').next().unwrap_or(fname);
-        if fname != "+page.svelte" && fname != "+layout.svelte" && fname != "+error.svelte" {
-            return;
-        }
-        if let Some(routes_dir) = ctx
-            .config
-            .settings
-            .as_ref()
-            .and_then(|s| s.get("svelte"))
-            .and_then(|s| s.get("kit"))
-            .and_then(|s| s.get("files"))
-            .and_then(|s| s.get("routes"))
-            .and_then(|s| s.as_str())
-        {
-            if !file_path.contains(routes_dir) {
-                return;
-            }
-        }
-
         let Some(semantic) = ctx.instance_semantic else {
             return;
         };
-        let content_offset = ctx.instance_content_offset;
+        let Some(component) = route_component(ctx) else {
+            return;
+        };
+        // Ranges like `catalog:` say nothing about the version, assume the current one.
+        let version = &ctx.svelte_version;
+        let is_svelte5 =
+            version.includes_major(5) || !(version.includes_major(3) || version.includes_major(4));
+        let rune_props = match component {
+            "+layout.svelte" if is_svelte5 => LAYOUT_PROPS,
+            "+error.svelte" if is_svelte5 => ERROR_PROPS,
+            _ => PAGE_PROPS,
+        };
 
-        for stmt in &semantic.nodes().program().body {
-            match stmt {
-                // `export let name;` / `export let name = init;` — Svelte 3/4 props.
-                Statement::ExportNamedDeclaration(exp) => {
-                    check_export_named(ctx, content_offset, exp);
-                }
-                // `let { ... } = $props();` — Svelte 5 props.
-                Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Let => {
-                    for d in &vd.declarations {
-                        let is_props_call = d.init.as_ref().map_or(false, |init| match init {
-                            Expression::CallExpression(ce) => matches!(
-                                &ce.callee,
-                                Expression::Identifier(id) if id.name == "$props"
-                            ),
-                            _ => false,
-                        });
-                        if is_props_call {
-                            report_pattern_names(
-                                ctx,
-                                content_offset,
-                                &d.id,
-                                VALID_KIT_PROPS_SVELTE5,
-                            );
+        let mut invalid = Vec::new();
+        for node in semantic.nodes().iter() {
+            let AstKind::VariableDeclarator(declarator) = node.kind() else {
+                continue;
+            };
+            // Svelte 3 and 4: `export let foo` or `export let { foo } = bar`
+            if is_exported(semantic, node.id()) {
+                match &declarator.id {
+                    BindingPattern::BindingIdentifier(identifier) => {
+                        if !LEGACY_PROPS.contains(&identifier.name.as_str()) {
+                            invalid.push(declarator.span);
                         }
                     }
+                    _ => invalid.extend(invalid_keys(declarator, LEGACY_PROPS)),
                 }
-                _ => {}
             }
+            // Svelte 5: `let { foo } = $props()`
+            if is_props_call(declarator) {
+                invalid.extend(invalid_keys(declarator, rune_props));
+            }
+        }
+
+        let offset = ctx.instance_content_offset;
+        for span in invalid {
+            ctx.diagnostic(
+                "disallow invalid props in SvelteKit route components.",
+                Span::new(offset + span.start, offset + span.end),
+            );
         }
     }
 }
 
-fn check_export_named<'a>(
-    ctx: &mut LintContext<'_>,
-    content_offset: u32,
-    exp: &'a ExportNamedDeclaration<'a>,
-) {
-    let Some(decl) = &exp.declaration else { return };
-    let Declaration::VariableDeclaration(vd) = decl else {
-        return;
+fn is_exported(semantic: &Semantic<'_>, declarator: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let declaration = nodes.parent_id(declarator);
+    matches!(
+        nodes.parent_kind(declaration),
+        AstKind::ExportDeclaration(_)
+    )
+}
+
+fn is_props_call(declarator: &VariableDeclarator<'_>) -> bool {
+    matches!(
+        &declarator.init,
+        Some(Expression::CallExpression(call)) if call.callee.is_specific_id("$props")
+    )
+}
+
+/// Spans of the destructured property names that are not in `expected`.
+fn invalid_keys<'d>(
+    declarator: &'d VariableDeclarator<'_>,
+    expected: &'d [&'d str],
+) -> impl Iterator<Item = Span> + 'd {
+    let properties = match &declarator.id {
+        BindingPattern::ObjectPattern(object) => object.properties.as_slice(),
+        _ => &[],
     };
-    if !matches!(
-        vd.kind,
-        VariableDeclarationKind::Let | VariableDeclarationKind::Var
-    ) {
-        return;
-    }
-    for d in &vd.declarations {
-        report_pattern_names(ctx, content_offset, &d.id, VALID_KIT_PROPS);
-    }
-}
-
-fn report_pattern_names<'a>(
-    ctx: &mut LintContext<'_>,
-    content_offset: u32,
-    pat: &BindingPattern<'a>,
-    valid: &[&str],
-) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => {
-            if !valid.contains(&id.name.as_str()) {
-                report(ctx, content_offset, id.name.as_str(), id.span);
+    properties
+        .iter()
+        .filter_map(move |property| match &property.key {
+            PropertyKey::StaticIdentifier(key) if !expected.contains(&key.name.as_str()) => {
+                Some(key.span)
             }
-        }
-        BindingPattern::ObjectPattern(obj) => {
-            for prop in &obj.properties {
-                let key_name = match &prop.key {
-                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                    oxc::ast::ast::PropertyKey::StringLiteral(l) => l.value.as_str(),
-                    _ => continue,
-                };
-                if !valid.contains(&key_name) {
-                    report(ctx, content_offset, key_name, prop.key.span());
-                }
-            }
-            if let Some(rest) = &obj.rest {
-                if let BindingPattern::BindingIdentifier(id) = &rest.argument {
-                    if !valid.contains(&id.name.as_str()) {
-                        report(ctx, content_offset, id.name.as_str(), id.span);
-                    }
-                }
-            }
-        }
-        BindingPattern::ArrayPattern(_) => {
-            // Array destructuring of $props is invalid anyway; skip.
-        }
-        BindingPattern::AssignmentPattern(inner) => {
-            // `{ custom = 'default' }` — walk into the left-hand pattern.
-            report_pattern_names(ctx, content_offset, &inner.left, valid);
-        }
-    }
+            _ => None,
+        })
 }
-
-fn report(ctx: &mut LintContext<'_>, content_offset: u32, _name: &str, span: Span) {
-    let s = content_offset + span.start;
-    let e = content_offset + span.end;
-    ctx.diagnostic(
-        "disallow props other than data or errors in SvelteKit page components.",
-        Span::new(s, e),
-    );
-}
-
-// We accidentally introduced `BindingPatternKind` via oxc's re-export path;
-// if it disappears, this import needs updating.
-use oxc::span::GetSpan;

@@ -71,16 +71,16 @@ fn main() -> ExitCode {
             paths,
             config,
             all_rules,
-            fix: _,
+            fix,
             json,
             quiet,
-        } => cmd_lint(&paths, config.as_ref(), all_rules, json, quiet),
+        } => cmd_lint(&paths, config.as_ref(), all_rules, fix, json, quiet),
         Command::Parse {
             file,
             pretty,
             format,
         } => cmd_parse(&file, pretty, &format),
-        Command::Check { paths } => cmd_lint(&paths, None, false, false, false),
+        Command::Check { paths } => cmd_lint(&paths, None, false, false, false, false),
         Command::Rules => cmd_rules(),
         Command::Migrate { file, write } => cmd_convert_config(&file, write),
     }
@@ -140,7 +140,7 @@ fn load_lint_config(
     }
 
     Ok((
-        oxvelte::config::OxvelteConfig::load(search_dir),
+        oxvelte::config::OxvelteConfig::load(search_dir)?,
         search_dir.to_path_buf(),
     ))
 }
@@ -149,10 +149,12 @@ fn cmd_lint(
     paths: &[PathBuf],
     config_path: Option<&PathBuf>,
     all_rules: bool,
+    fix: bool,
     json_output: bool,
     quiet: bool,
 ) -> ExitCode {
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     // Load config (walks up from the first path, or cwd).
     let config_dir = paths
@@ -176,14 +178,7 @@ fn cmd_lint(
     let _ = &config_dir;
 
     #[allow(unused_mut)]
-    let mut lint = if all_rules {
-        linter::Linter::all()
-    } else {
-        linter::Linter::recommended()
-    };
-
-    // Drop rules disabled in config.
-    lint.remove_disabled_rules(&config);
+    let mut lint = linter::Linter::for_config(&config, all_rules);
 
     // Load custom JS rules when the feature is enabled.
     #[cfg(feature = "custom-rules")]
@@ -200,43 +195,31 @@ fn cmd_lint(
     let use_color = !json_output && atty::is(atty::Stream::Stderr);
     let start = std::time::Instant::now();
 
+    let write_failed = AtomicBool::new(false);
     let mut file_results: Vec<FileResult> = files
         .par_iter()
         .filter_map(|path| {
-            let source = std::fs::read_to_string(path).ok()?;
-            let path_str = path.to_string_lossy();
-            let is_svelte = path.extension().is_some_and(|e| e == "svelte");
-            let is_svelte_module =
-                path_str.ends_with(".svelte.js") || path_str.ends_with(".svelte.ts");
-            let file_path_owned = path_str.to_string();
-            let diags = if is_svelte {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let alloc = oxc::allocator::Allocator::default();
-                    let result = parser::parse(&source, &alloc);
-                    lint.lint_with_project_config_and_path(
-                        &result.ast,
-                        &source,
-                        &config,
-                        &file_path_owned,
-                    )
-                })) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        eprintln!("oxvelte: internal error parsing {}", path.display());
-                        return None;
+            let mut source = std::fs::read_to_string(path).ok()?;
+            let mut diags = lint_source(&lint, &config, path, &source)?;
+            if fix {
+                let original = source.clone();
+                for _ in 0..MAX_FIX_PASSES {
+                    let fixed = linter::apply_fixes(&source, &diags);
+                    if fixed == source {
+                        break;
+                    }
+                    diags = lint_source(&lint, &config, path, &fixed)?;
+                    source = fixed;
+                }
+                if source != original {
+                    if let Err(e) = std::fs::write(path, &source) {
+                        eprintln!("oxvelte: could not write {}: {e}", path.display());
+                        write_failed.store(true, Ordering::Relaxed);
+                        diags = lint_source(&lint, &config, path, &original)?;
+                        source = original;
                     }
                 }
-            } else if is_svelte_module {
-                let is_ts = path_str.ends_with(".ts");
-                lint.lint_svelte_script_with_project_config_and_path(
-                    &source,
-                    is_ts,
-                    &config,
-                    &file_path_owned,
-                )
-            } else {
-                lint.lint_script_with_project_config_and_path(&source, &config, &file_path_owned)
-            };
+            }
             if diags.is_empty() {
                 return None;
             }
@@ -324,11 +307,40 @@ fn cmd_lint(
             );
         }
     }
-    if error_count > 0 {
+    if error_count > 0 || write_failed.into_inner() {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// A fix can expose another one. ESLint stops after the same number of passes.
+const MAX_FIX_PASSES: usize = 10;
+
+/// Lint one file's text. Returns `None` if the parser or a rule panicked.
+fn lint_source(
+    lint: &linter::Linter,
+    config: &oxvelte::config::OxvelteConfig,
+    path: &std::path::Path,
+    source: &str,
+) -> Option<Vec<linter::LintDiagnostic>> {
+    let file = path.to_string_lossy();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if file.ends_with(".svelte") {
+            let alloc = oxc::allocator::Allocator::default();
+            let parsed = parser::parse(source, &alloc);
+            lint.lint_with_project_config_and_path(&parsed.ast, source, config, &file)
+        } else if file.ends_with(".svelte.js") || file.ends_with(".svelte.ts") {
+            let is_ts = file.ends_with(".ts");
+            lint.lint_svelte_script_with_project_config_and_path(source, is_ts, config, &file)
+        } else {
+            lint.lint_script_with_project_config_and_path(source, config, &file)
+        }
+    }));
+    if result.is_err() {
+        eprintln!("oxvelte: internal error linting {}", path.display());
+    }
+    result.ok()
 }
 
 fn diagnostic_severity(
@@ -601,6 +613,7 @@ const SVELTE_VISITORS: &[&str] = &[
     "SvelteRenderTag",
     "SvelteDebugTag",
     "SvelteConstTag",
+    "SvelteDeclarationTag",
     "SvelteScriptElement",
     "SvelteStyleElement",
     "SvelteFragment",
@@ -743,7 +756,8 @@ fn offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
             line += 1;
             col = 1;
         } else {
-            col += 1;
+            // Editors and ESLint count columns in UTF-16 code units.
+            col += ch.len_utf16();
         }
     }
     (line, col)

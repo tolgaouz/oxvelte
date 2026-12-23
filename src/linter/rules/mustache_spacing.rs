@@ -6,7 +6,6 @@
 use crate::ast::{Attribute, AttributeMeta, TemplateNode};
 use crate::linter::{walk_template_nodes, Fix, LintContext, Rule};
 use oxc::span::Span;
-use std::collections::HashSet;
 
 pub struct MustacheSpacing;
 
@@ -49,10 +48,6 @@ impl Rule for MustacheSpacing {
             .unwrap_or("never")
             .to_string();
         let template_tag_spans = ctx.ast.html.template_tag_spans.clone();
-        let template_tag_span_keys: HashSet<(u32, u32)> = template_tag_spans
-            .iter()
-            .map(|tag| (tag.span.start, tag.span.end))
-            .collect();
 
         walk_template_nodes(&ctx.ast.html, &mut |node| {
             if let TemplateNode::Element(el) = node {
@@ -65,13 +60,21 @@ impl Rule for MustacheSpacing {
                             if attributes_always { "always" } else { "never" },
                             true,
                         ),
-                        Attribute::NormalAttribute { .. } => {
+                        // Upstream has no option for `{@attach ...}`.
+                        Attribute::NormalAttribute { name, .. } if name == "@attach" => {}
+                        Attribute::NormalAttribute { name, .. } => {
+                            // `<svelte:element this={...}>` counts as a directive.
+                            let always = if name == "this" && el.kind().is_svelte_special() {
+                                directives_always
+                            } else {
+                                attributes_always
+                            };
                             for span in mustache_spans(meta) {
                                 check_mustache(
                                     ctx,
                                     span,
-                                    attributes_always,
-                                    if attributes_always { "always" } else { "never" },
+                                    always,
+                                    if always { "always" } else { "never" },
                                     true,
                                 );
                             }
@@ -93,9 +96,6 @@ impl Rule for MustacheSpacing {
 
             match node {
                 TemplateNode::MustacheTag(tag) => {
-                    if template_tag_span_keys.contains(&(tag.span.start, tag.span.end)) {
-                        return;
-                    }
                     check_mustache(
                         ctx,
                         tag.span,
@@ -111,6 +111,9 @@ impl Rule for MustacheSpacing {
                     check_mustache(ctx, tag.span, tags_opening_always, &closing, true);
                 }
                 TemplateNode::RenderTag(tag) => {
+                    check_mustache(ctx, tag.span, tags_opening_always, &closing, true);
+                }
+                TemplateNode::DeclarationTag(tag) => {
                     check_mustache(ctx, tag.span, tags_opening_always, &closing, true);
                 }
                 _ => {}

@@ -70,7 +70,7 @@ fn is_root_scope_kind(kind: AstKind) -> bool {
         AstKind::Program(_)
             | AstKind::FunctionBody(_)
             | AstKind::StaticBlock(_)
-            | AstKind::ExportNamedDeclaration(_)
+            | AstKind::ExportDeclaration(_)
             | AstKind::ExportDefaultDeclaration(_)
     )
 }

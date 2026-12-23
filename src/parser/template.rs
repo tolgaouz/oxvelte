@@ -44,6 +44,18 @@ pub fn parse_fragment_with_errors<'a>(
     }
 }
 
+/// Attributes of a top-level `<script>` or `<style>` tag, whose span the AST
+/// keeps as raw text.
+pub(crate) fn parse_tag_attributes(source: &str, attrs_span: Span) -> Vec<Attribute> {
+    let allocator = Allocator::default();
+    let mut parser = TemplateParser::new(&source[..attrs_span.end as usize], &allocator);
+    parser.pos = attrs_span.start as usize;
+    parser
+        .parse_attributes()
+        .map(|(attributes, _)| attributes)
+        .unwrap_or_default()
+}
+
 /// The template parser state machine.
 struct TemplateParser<'a> {
     source: &'a str,
@@ -192,7 +204,7 @@ enum OpenNode<'a> {
 }
 
 impl<'a> OpenNode<'a> {
-    fn as_element(&self) -> Option<&OpenElement> {
+    fn as_element(&self) -> Option<&OpenElement<'_>> {
         match self {
             Self::Element(e) => Some(e),
             Self::Block(_) => None,
@@ -1136,7 +1148,7 @@ impl<'a> TemplateParser<'a> {
     /// block.
     fn finalize_top_open_block_with_close_tag(&mut self) -> Result<(), OxcDiagnostic> {
         debug_assert!(matches!(self.open_nodes.last(), Some(OpenNode::Block(_))));
-        debug_assert!(self.looking_at("{/") && !self.looking_at("{/*"));
+        debug_assert!(self.looking_at_block_close());
         let fragment_end = self.pos as u32;
         let close_span = self.consume_block_close()?;
         self.record_template_tag(close_span, false, true);
@@ -1347,7 +1359,7 @@ impl<'a> TemplateParser<'a> {
             }
 
             if let Some(parent_name) = parent_open_name.as_deref() {
-                if !close_name.is_empty() && !close_name.eq_ignore_ascii_case(parent_name) {
+                if !close_name.is_empty() && close_name != parent_name {
                     // Mismatched close — implicit-close the inner element and
                     // re-poll the same token so an outer match can claim it.
                     self.implicit_close_top_open_element()?;
@@ -1378,7 +1390,7 @@ impl<'a> TemplateParser<'a> {
                 let _ = close_name;
                 Ok(FragmentStep::Exit)
             }
-        } else if self.looking_at("{/") && !self.looking_at("{/*") {
+        } else if self.looking_at_block_close() {
             let found = self.peek_block_close_name();
             let checkpoint = self.current_frame_open_nodes_checkpoint();
 
@@ -1531,7 +1543,10 @@ impl<'a> TemplateParser<'a> {
             self.report_error("Expected 'html', 'render', 'attach', 'const', or 'debug'");
             Ok(FragmentStep::Node(self.parse_mustache_with_recovery()))
         } else if self.looking_at("{") {
-            Ok(FragmentStep::Node(self.parse_mustache_with_recovery()))
+            Ok(FragmentStep::Node(match self.try_parse_declaration_tag() {
+                Some(tag) => tag,
+                None => self.parse_mustache_with_recovery(),
+            }))
         } else if self.looking_at("<") {
             Ok(self.parse_element_with_recovery(frame))
         } else {
@@ -1543,7 +1558,29 @@ impl<'a> TemplateParser<'a> {
 
     #[inline]
     fn looking_at(&self, prefix: &str) -> bool {
-        self.source[self.pos..].starts_with(prefix)
+        self.matched_len(prefix).is_some()
+    }
+
+    /// Length of the source text that matches `prefix` at the current position.
+    /// Svelte allows whitespace between the `{` and the `#`, `:`, `/` or `@` of
+    /// a block or tag, so `{#if` also matches `{ #if`.
+    fn matched_len(&self, prefix: &str) -> Option<usize> {
+        let remaining = self.remaining();
+        if remaining.starts_with(prefix) {
+            return Some(prefix.len());
+        }
+        let marker = prefix
+            .strip_prefix('{')
+            .filter(|rest| rest.starts_with(['#', ':', '/', '@']))?;
+        let inner = remaining.strip_prefix('{')?.trim_start();
+        inner
+            .starts_with(marker)
+            .then(|| remaining.len() - inner.len() + marker.len())
+    }
+
+    /// Whether this is a `{/block}` tag and not an expression that starts with a comment.
+    fn looking_at_block_close(&self) -> bool {
+        self.looking_at("{/") && !self.looking_at("{/*") && !self.looking_at("{//")
     }
 
     #[inline]
@@ -1562,12 +1599,11 @@ impl<'a> TemplateParser<'a> {
     }
 
     fn looking_at_svelte_keyword(&self, prefix: &str, keyword: &str) -> bool {
-        self.looking_at(prefix)
-            && self.source[self.pos + prefix.len()..].starts_with(keyword)
-            && scanner::is_svelte_keyword_boundary(
-                self.source,
-                self.pos + prefix.len() + keyword.len(),
-            )
+        self.matched_len(prefix).is_some_and(|len| {
+            let keyword_start = self.pos + len;
+            self.source[keyword_start..].starts_with(keyword)
+                && scanner::is_svelte_keyword_boundary(self.source, keyword_start + keyword.len())
+        })
     }
 
     fn looking_at_svelte_keyword_missing_whitespace(
@@ -1575,13 +1611,13 @@ impl<'a> TemplateParser<'a> {
         prefix: &str,
         keywords: &[&str],
     ) -> bool {
-        if !self.looking_at(prefix) {
+        let Some(len) = self.matched_len(prefix) else {
             return false;
-        }
+        };
 
         keywords.iter().any(|keyword| {
-            let after_keyword = self.pos + prefix.len() + keyword.len();
-            self.source[self.pos + prefix.len()..].starts_with(keyword)
+            let after_keyword = self.pos + len + keyword.len();
+            self.source[self.pos + len..].starts_with(keyword)
                 && self
                     .source
                     .as_bytes()
@@ -1594,7 +1630,7 @@ impl<'a> TemplateParser<'a> {
         if !self.looking_at_continuation("else") {
             return false;
         }
-        let mut pos = self.pos + "{:else".len();
+        let mut pos = self.pos + self.matched_len("{:else").unwrap_or_default();
         let bytes = self.source.as_bytes();
         while pos < self.source.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
@@ -1604,8 +1640,7 @@ impl<'a> TemplateParser<'a> {
     }
 
     fn looking_at_invalid_elseif(&self) -> bool {
-        self.looking_at("{:elseif")
-            && scanner::is_svelte_keyword_boundary(self.source, self.pos + "{:elseif".len())
+        self.looking_at_continuation("elseif")
     }
 
     fn peek_block_continuation(&self) -> Option<BlockContinuation> {
@@ -1629,11 +1664,11 @@ impl<'a> TemplateParser<'a> {
     }
 
     fn peek_block_close_name(&self) -> String {
-        if !self.looking_at("{/") || self.looking_at("{/*") {
+        if !self.looking_at_block_close() {
             return String::new();
         }
 
-        let mut pos = self.pos + 2;
+        let mut pos = self.pos + self.matched_len("{/").unwrap_or_default();
         let bytes = self.source.as_bytes();
         while pos < self.source.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
@@ -1654,7 +1689,7 @@ impl<'a> TemplateParser<'a> {
     #[inline]
     fn looking_at_start_tag(&self, tag_name: &str) -> bool {
         let prefix = format!("<{}", tag_name);
-        scanner::starts_with_ascii_case_insensitive(self.remaining(), &prefix)
+        self.remaining().starts_with(&prefix)
             && scanner::is_tag_name_boundary(self.source, self.pos + prefix.len())
     }
 
@@ -1664,8 +1699,8 @@ impl<'a> TemplateParser<'a> {
     }
 
     fn eat(&mut self, expected: &str) -> Result<(), OxcDiagnostic> {
-        if self.looking_at(expected) {
-            self.pos += expected.len();
+        if let Some(len) = self.matched_len(expected) {
+            self.pos += len;
             Ok(())
         } else {
             Err(OxcDiagnostic::error(format!(
@@ -1722,7 +1757,7 @@ impl<'a> TemplateParser<'a> {
         if self
             .last_auto_closed_tag
             .as_ref()
-            .is_some_and(|tag| tag.tag.eq_ignore_ascii_case(close_name))
+            .is_some_and(|tag| tag.tag == close_name)
         {
             return self.last_auto_closed_tag.take().map(|tag| tag.reason);
         }
@@ -1827,9 +1862,7 @@ impl<'a> TemplateParser<'a> {
                 // Not a valid closing tag (e.g., </textaread) — treat as text
             }
 
-            if tag_name.eq_ignore_ascii_case("textarea")
-                && (self.looking_at("{#") || self.looking_at("{@"))
-            {
+            if tag_name == "textarea" && (self.looking_at("{#") || self.looking_at("{@")) {
                 self.report_invalid_textarea_tag_placement();
             }
 
@@ -1900,11 +1933,8 @@ impl<'a> TemplateParser<'a> {
         if self.looking_at_else_if() {
             return false;
         }
-        if self.looking_at("{:else}") {
-            return true;
-        }
-        let after = &self.source[self.pos + 6..];
-        after.trim_start().starts_with('}')
+        self.matched_len("{:else")
+            .is_some_and(|len| self.remaining()[len..].trim_start().starts_with('}'))
     }
 
     /// Peek at the closing tag name (e.g., "</div>" → "div") without advancing.
@@ -1943,18 +1973,17 @@ impl<'a> TemplateParser<'a> {
 
         // Try exact match first, then prefix with whitespace
         loop {
-            if let Some(idx) = scanner::find_ascii_case_insensitive(self.remaining(), close_prefix)
-            {
+            if let Some(idx) = self.remaining().find(close_prefix) {
                 self.pos += idx;
             } else {
                 self.pos = self.source.len();
                 break;
             }
-            if scanner::starts_with_ascii_case_insensitive(self.remaining(), close_tag_exact) {
+            if self.remaining().starts_with(close_tag_exact) {
                 self.pos += close_tag_exact.len();
                 break;
             }
-            if scanner::starts_with_ascii_case_insensitive(self.remaining(), close_prefix) {
+            if self.remaining().starts_with(close_prefix) {
                 let after = &self.source[self.pos + close_prefix.len()..];
                 if after.trim_start().starts_with('>') {
                     // Skip to the >
@@ -2252,11 +2281,6 @@ impl<'a> TemplateParser<'a> {
         let expression_span = Span::new(expression_start, self.pos as u32);
         self.eat("}")?;
         let span = Span::new(start, self.pos as u32);
-        if let Some((has_expression, check_closing)) =
-            template_tag_metadata_from_mustache_expression(&expression)
-        {
-            self.record_template_tag(span, has_expression, check_closing);
-        }
         let expression_ast = parse_expr_into(self.allocator, &expression);
         Ok(TemplateNode::MustacheTag(MustacheTag {
             expression,
@@ -2324,6 +2348,36 @@ impl<'a> TemplateParser<'a> {
         }))
     }
 
+    /// Parse `{const ...}` / `{let ...}`. Leaves the position untouched and
+    /// returns `None` when the braces hold anything else.
+    fn try_parse_declaration_tag(&mut self) -> Option<TemplateNode<'a>> {
+        let inner = self.remaining().strip_prefix('{')?.trim_start();
+        tag_keyword(inner, "const").or_else(|| tag_keyword(inner, "let"))?;
+
+        let start = self.pos;
+        self.pos = self.source.len() - inner.len();
+        let declaration_start = self.pos;
+        let declaration = self
+            .read_expression()
+            .map(|text| text.trim_end().to_string());
+        match declaration {
+            Ok(declaration) if self.looking_at("}") && is_variable_declaration(&declaration) => {
+                self.pos += 1;
+                let declaration_end = declaration_start + declaration.len();
+                Some(TemplateNode::DeclarationTag(DeclarationTag {
+                    declaration,
+                    span: Span::new(start as u32, self.pos as u32),
+                    declaration_span: Span::new(declaration_start as u32, declaration_end as u32),
+                    _phantom: PhantomData,
+                }))
+            }
+            _ => {
+                self.pos = start;
+                None
+            }
+        }
+    }
+
     fn parse_render_tag(&mut self) -> Result<TemplateNode<'a>, OxcDiagnostic> {
         let start = self.pos as u32;
         self.eat("{@render")?;
@@ -2389,10 +2443,8 @@ impl<'a> TemplateParser<'a> {
         };
 
         let is_void = is_void_element(&name);
-        let parse_raw_text_mustaches = name.eq_ignore_ascii_case("textarea");
-        let is_raw_text = parse_raw_text_mustaches
-            || name.eq_ignore_ascii_case("script")
-            || name.eq_ignore_ascii_case("style");
+        let parse_raw_text_mustaches = name == "textarea";
+        let is_raw_text = parse_raw_text_mustaches || name == "script" || name == "style";
         let context = self.enter_element_context(&name, &attributes);
 
         // Self-closing / void elements have no children — build immediately.
@@ -2509,7 +2561,7 @@ impl<'a> TemplateParser<'a> {
         attributes: &[Attribute],
         children: &[TemplateNode<'a>],
     ) {
-        if !name.eq_ignore_ascii_case("textarea") || children.is_empty() {
+        if name != "textarea" || children.is_empty() {
             return;
         }
 
@@ -3053,6 +3105,7 @@ impl<'a> TemplateParser<'a> {
                 | TemplateNode::RawMustacheTag(_)
                 | TemplateNode::DebugTag(_)
                 | TemplateNode::ConstTag(_)
+                | TemplateNode::DeclarationTag(_)
                 | TemplateNode::RenderTag(_)
                 | TemplateNode::Comment(_) => {}
             }
@@ -3120,6 +3173,7 @@ impl<'a> TemplateParser<'a> {
             | TemplateNode::RawMustacheTag(_)
             | TemplateNode::DebugTag(_)
             | TemplateNode::ConstTag(_)
+            | TemplateNode::DeclarationTag(_)
             | TemplateNode::RenderTag(_)
             | TemplateNode::Comment(_) => {}
         }
@@ -3177,6 +3231,7 @@ impl<'a> TemplateParser<'a> {
             TemplateNode::RawMustacheTag(_)
             | TemplateNode::DebugTag(_)
             | TemplateNode::ConstTag(_)
+            | TemplateNode::DeclarationTag(_)
             | TemplateNode::RenderTag(_)
             | TemplateNode::Comment(_)
             | TemplateNode::Text(_) => {}
@@ -3261,6 +3316,7 @@ impl<'a> TemplateParser<'a> {
             | TemplateNode::RawMustacheTag(_)
             | TemplateNode::DebugTag(_)
             | TemplateNode::ConstTag(_)
+            | TemplateNode::DeclarationTag(_)
             | TemplateNode::RenderTag(_)
             | TemplateNode::Comment(_) => {}
         }
@@ -3343,6 +3399,7 @@ impl<'a> TemplateParser<'a> {
             | TemplateNode::RawMustacheTag(_)
             | TemplateNode::DebugTag(_)
             | TemplateNode::ConstTag(_)
+            | TemplateNode::DeclarationTag(_)
             | TemplateNode::RenderTag(_)
             | TemplateNode::Comment(_) => {}
         }
@@ -3516,6 +3573,11 @@ impl<'a> TemplateParser<'a> {
                     self.report_error(experimental_async_message());
                 }
             }
+            TemplateNode::DeclarationTag(tag) => {
+                if declaration_has_await_outside_functions(&tag.declaration) {
+                    self.report_error(experimental_async_message());
+                }
+            }
             TemplateNode::RenderTag(tag) => {
                 if expression_text_has_await_outside_functions(&tag.expression, allocator) {
                     self.report_error(experimental_async_message());
@@ -3577,6 +3639,11 @@ impl<'a> TemplateParser<'a> {
             }
             TemplateNode::ConstTag(tag) => {
                 if const_declaration_has_invalid_arguments_usage(&tag.declaration) {
+                    self.report_error(invalid_arguments_usage_message());
+                }
+            }
+            TemplateNode::DeclarationTag(tag) => {
+                if declaration_has_invalid_arguments_usage(&tag.declaration) {
                     self.report_error(invalid_arguments_usage_message());
                 }
             }
@@ -3763,7 +3830,7 @@ impl<'a> TemplateParser<'a> {
             self.report_error(custom_element_invalid_message());
             return;
         };
-        if !parsed.errors.is_empty() {
+        if parsed.diagnostics.has_errors() {
             self.report_error(custom_element_invalid_message());
             return;
         }
@@ -3958,18 +4025,12 @@ impl<'a> TemplateParser<'a> {
             let attr_start = self.pos as u32;
             let attr_name_start = self.pos;
             while self.pos < self.source.len() {
+                // Same terminators as Svelte, so `class:w-[10px]` is one name.
                 let ch = self.source.as_bytes()[self.pos];
-                if ch.is_ascii_alphanumeric()
-                    || ch == b'-'
-                    || ch == b'_'
-                    || ch == b':'
-                    || ch == b'|'
-                    || ch == b'.'
-                {
-                    self.pos += 1;
-                } else {
+                if ch.is_ascii_whitespace() || matches!(ch, b'=' | b'/' | b'>' | b'"' | b'\'') {
                     break;
                 }
+                self.pos += 1;
             }
             let attr_name = &self.source[attr_name_start..self.pos];
             let name_end = self.pos;
@@ -4054,7 +4115,8 @@ impl<'a> TemplateParser<'a> {
 
             // Regular attribute — check for value
             self.skip_whitespace();
-            let (value, mut meta) = if self.looking_at("=") {
+            let has_value = self.looking_at("=");
+            let (value, mut meta) = if has_value {
                 self.eat("=")?;
                 self.skip_whitespace();
                 let mut parsed = self.parse_attribute_value()?;
@@ -4088,7 +4150,10 @@ impl<'a> TemplateParser<'a> {
             attributes.push(Attribute::NormalAttribute {
                 name: attr_name.to_string(),
                 value,
-                span: Span::new(attr_start, self.pos as u32),
+                span: Span::new(
+                    attr_start,
+                    if has_value { self.pos } else { name_end } as u32,
+                ),
             });
             attribute_meta.push(meta);
         }
@@ -4452,7 +4517,6 @@ impl<'a> TemplateParser<'a> {
         let header_span = Span::new(header_start, self.pos as u32);
         let header = raw_header.trim().to_string();
         self.eat("}")?;
-        self.record_template_tag(Span::new(start, self.pos as u32), true, true);
         let body_start = self.pos as u32;
 
         // Detect the shorthand forms `{#await expr then x}` and
@@ -4485,6 +4549,13 @@ impl<'a> TemplateParser<'a> {
             expression = header;
         }
         let expression_span = span_for_header_part(header_span, raw_header, &expression);
+        // `{#await expr then}` ends with a keyword, not an expression.
+        let ends_with_expression = match active {
+            AwaitArmKind::Pending => true,
+            AwaitArmKind::Then => then_arm.binding.is_some(),
+            AwaitArmKind::Catch => catch_arm.binding.is_some(),
+        };
+        self.record_template_tag(Span::new(start, body_start), ends_with_expression, true);
 
         self.open_nodes
             .push(OpenNode::Block(OpenBlock::Await(OpenAwaitBlock {
@@ -4608,38 +4679,6 @@ struct SnippetHeaderParts {
     type_params_span: Option<Span>,
     params: String,
     params_span: Option<Span>,
-}
-
-fn template_tag_metadata_from_mustache_expression(expression: &str) -> Option<(bool, bool)> {
-    let inner = expression.trim();
-    if tag_keyword_after_marker(inner, '#', &["if", "each", "await", "key", "snippet"]).is_some() {
-        return Some((true, true));
-    }
-    if tag_keyword_after_marker(inner, '/', &["if", "each", "await", "key", "snippet"]).is_some() {
-        return Some((false, true));
-    }
-    if let Some(rest) = tag_keyword_after_marker(inner, ':', &["else"]) {
-        let has_expression = tag_keyword(rest.trim_start(), "if")
-            .is_some_and(|after_if| !after_if.trim().is_empty());
-        return Some((has_expression, true));
-    }
-    for keyword in ["then", "catch"] {
-        if let Some(rest) = tag_keyword_after_marker(inner, ':', &[keyword]) {
-            let has_expression = !rest.trim().is_empty();
-            return Some((has_expression, has_expression));
-        }
-    }
-    if tag_keyword_after_marker(inner, '@', &["html", "debug", "render"]).is_some() {
-        return Some((true, true));
-    }
-    None
-}
-
-fn tag_keyword_after_marker<'a>(text: &'a str, marker: char, keywords: &[&str]) -> Option<&'a str> {
-    let rest = text.strip_prefix(marker)?;
-    keywords
-        .iter()
-        .find_map(|keyword| tag_keyword(rest, keyword))
 }
 
 fn tag_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
@@ -4974,7 +5013,7 @@ fn debug_tag_has_invalid_arguments(raw_identifiers: &str, allocator: &Allocator)
     }
 
     let parsed = crate::parser::expression::parse_template_expression(trimmed, allocator);
-    if !parsed.errors.is_empty() {
+    if parsed.diagnostics.has_errors() {
         return false;
     }
     let Some(expression) = crate::parser::expression::unwrap_template_expression(&parsed) else {
@@ -5007,7 +5046,7 @@ fn render_tag_expression_diagnostics(
     }
 
     let parsed = crate::parser::expression::parse_template_expression(trimmed, allocator);
-    if !parsed.errors.is_empty() {
+    if parsed.diagnostics.has_errors() {
         return Vec::new();
     }
     let Some(expression) = crate::parser::expression::unwrap_template_expression(&parsed) else {
@@ -5067,6 +5106,20 @@ fn render_tag_callee_uses_forbidden_helper(callee: &oxc::ast::ast::Expression<'_
         },
         _ => false,
     }
+}
+
+fn is_variable_declaration(source: &str) -> bool {
+    use oxc::ast::ast::Statement;
+    use oxc::parser::Parser;
+    use oxc::span::SourceType;
+
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
+    !parsed.diagnostics.has_errors()
+        && matches!(
+            parsed.program.body.as_slice(),
+            [Statement::VariableDeclaration(_)]
+        )
 }
 
 fn const_tag_declaration_diagnostic(raw_declaration: &str) -> Option<&'static str> {
@@ -5199,7 +5252,7 @@ fn parse_expr_into<'a>(
     // with the rest discarded, producing false positives in rules that
     // treat the result as the full expression).
     let result = crate::parser::expression::parse_template_expression(trimmed, allocator);
-    if !result.errors.is_empty() {
+    if result.diagnostics.has_errors() {
         return None;
     }
     let expr = crate::parser::expression::unwrap_template_expression(&result)?;
@@ -6147,6 +6200,7 @@ where
         | TemplateNode::RawMustacheTag(_)
         | TemplateNode::DebugTag(_)
         | TemplateNode::ConstTag(_)
+        | TemplateNode::DeclarationTag(_)
         | TemplateNode::RenderTag(_)
         | TemplateNode::Comment(_) => {}
     }
@@ -6222,6 +6276,11 @@ fn collect_slot_snippet_node_usage(
         }
         TemplateNode::ConstTag(tag) => {
             if const_declaration_uses_slots_identifier(&tag.declaration) {
+                usage.uses_slots_identifier = true;
+            }
+        }
+        TemplateNode::DeclarationTag(tag) => {
+            if declaration_uses_slots_identifier(&tag.declaration) {
                 usage.uses_slots_identifier = true;
             }
         }
@@ -6341,13 +6400,16 @@ fn expression_uses_slots_identifier(raw_expression: &str, allocator: &Allocator)
 }
 
 fn const_declaration_uses_slots_identifier(raw_declaration: &str) -> bool {
+    declaration_uses_slots_identifier(&format!("const {raw_declaration}"))
+}
+
+fn declaration_uses_slots_identifier(declaration: &str) -> bool {
     use oxc::ast_visit::Visit;
     use oxc::parser::Parser;
     use oxc::span::SourceType;
 
-    let wrapper = format!("const {raw_declaration}");
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapper, SourceType::ts()).parse();
+    let parsed = Parser::new(&allocator, declaration, SourceType::ts()).parse();
     let mut visitor = SlotsIdentifierVisitor { found: false };
     visitor.visit_program(&parsed.program);
     visitor.found
@@ -6476,26 +6538,32 @@ fn expression_text_has_invalid_arguments_usage(
 }
 
 fn const_declaration_has_invalid_arguments_usage(raw_declaration: &str) -> bool {
+    declaration_has_invalid_arguments_usage(&format!("const {raw_declaration}"))
+}
+
+fn declaration_has_invalid_arguments_usage(declaration: &str) -> bool {
     use oxc::ast_visit::Visit;
     use oxc::parser::Parser;
     use oxc::span::SourceType;
 
-    let wrapper = format!("const {raw_declaration}");
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapper, SourceType::ts()).parse();
+    let parsed = Parser::new(&allocator, declaration, SourceType::ts()).parse();
     let mut visitor = InvalidArgumentsUsageVisitor { found: false };
     visitor.visit_program(&parsed.program);
     visitor.found
 }
 
 fn const_declaration_has_await_outside_functions(raw_declaration: &str) -> bool {
+    declaration_has_await_outside_functions(&format!("const {raw_declaration}"))
+}
+
+fn declaration_has_await_outside_functions(declaration: &str) -> bool {
     use oxc::ast_visit::Visit;
     use oxc::parser::Parser;
     use oxc::span::SourceType;
 
-    let wrapper = format!("const {raw_declaration}");
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &wrapper, SourceType::ts()).parse();
+    let parsed = Parser::new(&allocator, declaration, SourceType::ts()).parse();
     let mut visitor = AwaitExpressionVisitor { found: false };
     visitor.visit_program(&parsed.program);
     visitor.found
@@ -6648,7 +6716,7 @@ fn parenthesized_sequence_expression<'a>(
 fn binding_sequence_part_has_illegal_await(expression: &oxc::ast::ast::Expression<'_>) -> bool {
     match strip_parentheses(expression) {
         oxc::ast::ast::Expression::ArrowFunctionExpression(arrow) => {
-            function_body_contains_await_outside_nested_functions(&arrow.body)
+            arrow_body_contains_await(&arrow.body)
         }
         expression => expression_contains_await_outside_functions(expression),
     }
@@ -6689,13 +6757,11 @@ fn expression_contains_await_outside_functions(expression: &oxc::ast::ast::Expre
     visitor.found
 }
 
-fn function_body_contains_await_outside_nested_functions(
-    body: &oxc::ast::ast::FunctionBody<'_>,
-) -> bool {
+fn arrow_body_contains_await(body: &oxc::ast::ast::ArrowFunctionBody<'_>) -> bool {
     use oxc::ast_visit::Visit;
 
     let mut visitor = AwaitExpressionVisitor { found: false };
-    visitor.visit_function_body(body);
+    visitor.visit_arrow_function_body(body);
     visitor.found
 }
 
@@ -6742,7 +6808,9 @@ fn motion_significant_child_count(nodes: &[TemplateNode<'_>]) -> usize {
     nodes
         .iter()
         .filter(|node| match node {
-            TemplateNode::Comment(_) | TemplateNode::ConstTag(_) => false,
+            TemplateNode::Comment(_)
+            | TemplateNode::ConstTag(_)
+            | TemplateNode::DeclarationTag(_) => false,
             TemplateNode::Text(text) if text.data.trim().is_empty() => false,
             _ => true,
         })
@@ -7171,7 +7239,7 @@ fn custom_element_object_error(
     if let Some(shadow) = shadow {
         match strip_parentheses(shadow) {
             oxc::ast::ast::Expression::StringLiteral(literal)
-                if matches!(literal.value.as_str(), "open" | "none") => {}
+                if matches!(literal.value.as_str(), Some("open" | "none")) => {}
             oxc::ast::ast::Expression::ObjectExpression(_) => {}
             _ => return Some(custom_element_shadow_invalid_message()),
         }
@@ -7227,7 +7295,7 @@ fn object_property_identifier_value<'node, 'a>(
     let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(property) = property else {
         return None;
     };
-    if property.computed {
+    if property.key.is_computed() {
         return None;
     }
     let oxc::ast::ast::PropertyKey::StaticIdentifier(key) = &property.key else {
@@ -7240,7 +7308,7 @@ fn expression_string_literal_value<'a>(
     expression: &'a oxc::ast::ast::Expression<'a>,
 ) -> Option<&'a str> {
     match expression {
-        oxc::ast::ast::Expression::StringLiteral(literal) => Some(literal.value.as_str()),
+        oxc::ast::ast::Expression::StringLiteral(literal) => literal.value.as_str(),
         _ => None,
     }
 }
@@ -7333,8 +7401,8 @@ fn valid_svelte_meta_tag_list() -> &'static str {
 
 /// Check if opening a new element should implicitly close the parent.
 fn should_implicitly_close(parent: &str, child: &str) -> bool {
-    let parent_is = |name: &str| parent.eq_ignore_ascii_case(name);
-    let child_is = |name: &str| child.eq_ignore_ascii_case(name);
+    let parent_is = |name: &str| parent == name;
+    let child_is = |name: &str| child == name;
     let child_is_any = |names: &[&str]| names.iter().any(|name| child_is(name));
 
     if parent_is("li") {
@@ -7452,6 +7520,22 @@ mod tests {
             })
             .count();
         assert_eq!(invalid_name_errors, 2, "{errors:?}");
+    }
+
+    #[test]
+    fn test_parse_blocks_with_space_after_brace() {
+        let alloc = Allocator::default();
+        let source = "{ #if a }x{ :else if b }y{ :else }z{ /if }{ @html c }{ /* d */ e }";
+        let result = crate::parser::parse(source, &alloc);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(matches!(
+            result.ast.html.nodes.as_slice(),
+            [
+                TemplateNode::IfBlock(_),
+                TemplateNode::RawMustacheTag(_),
+                TemplateNode::MustacheTag(_),
+            ]
+        ));
     }
 
     #[test]
@@ -8546,8 +8630,8 @@ mod tests {
     }
 
     #[test]
-    fn test_element_close_tag_is_case_insensitive() {
-        let source = "<DIV><SPAN>ok</span></DIV><p>after</p>";
+    fn test_element_close_tag_matches_exactly() {
+        let source = "<DIV><SPAN>ok</SPAN></DIV><p>after</p>";
         let alloc = oxc::allocator::Allocator::default();
         let result = parse_fragment(source, &alloc).unwrap();
 
@@ -8563,15 +8647,27 @@ mod tests {
     }
 
     #[test]
+    fn test_components_named_like_void_elements_keep_children() {
+        let alloc = oxc::allocator::Allocator::default();
+        for source in ["<Input><b>x</b></Input>", "<Link>x</Link>"] {
+            let result = parse_fragment(source, &alloc).unwrap();
+            assert_eq!(result.nodes.len(), 1);
+            assert!(
+                matches!(&result.nodes[0], TemplateNode::Element(el) if el.children.len() == 1)
+            );
+        }
+    }
+
+    #[test]
     fn test_raw_text_close_tag_is_case_insensitive() {
-        let source = "<TEXTAREA><b>{value}</b></textarea><p>after</p>";
+        let source = "<textarea><b>{value}</b></TEXTAREA><p>after</p>";
         let alloc = oxc::allocator::Allocator::default();
         let result = parse_fragment(source, &alloc).unwrap();
 
         assert_eq!(result.nodes.len(), 2);
         match &result.nodes[0] {
             TemplateNode::Element(el) => {
-                assert_eq!(el.name, "TEXTAREA");
+                assert_eq!(el.name, "textarea");
                 assert_eq!(el.children.len(), 3);
                 assert!(matches!(&el.children[0], TemplateNode::Text(t) if t.data == "<b>"));
                 assert!(
@@ -8579,23 +8675,27 @@ mod tests {
                 );
                 assert!(matches!(&el.children[2], TemplateNode::Text(t) if t.data == "</b>"));
             }
-            other => panic!("expected TEXTAREA element, got {other:?}"),
+            other => panic!("expected textarea element, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_implicit_close_is_case_insensitive() {
-        let source = "<UL><LI>one<LI>two</UL>";
+    fn test_implicit_close_only_applies_to_html_elements() {
+        let source = "<ul><li>one<li>two</ul><List><Li>one<Li>two</Li></Li></List>";
         let alloc = oxc::allocator::Allocator::default();
         let result = parse_fragment(source, &alloc).unwrap();
 
         match &result.nodes[0] {
             TemplateNode::Element(ul) => {
                 assert_eq!(ul.children.len(), 2);
-                assert!(matches!(&ul.children[0], TemplateNode::Element(li) if li.name == "LI"));
-                assert!(matches!(&ul.children[1], TemplateNode::Element(li) if li.name == "LI"));
+                assert!(matches!(&ul.children[0], TemplateNode::Element(li) if li.name == "li"));
+                assert!(matches!(&ul.children[1], TemplateNode::Element(li) if li.name == "li"));
             }
-            other => panic!("expected UL element, got {other:?}"),
+            other => panic!("expected ul element, got {other:?}"),
+        }
+        match &result.nodes[1] {
+            TemplateNode::Element(list) => assert_eq!(list.children.len(), 1),
+            other => panic!("expected List element, got {other:?}"),
         }
     }
 
